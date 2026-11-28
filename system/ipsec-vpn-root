@@ -99,6 +99,14 @@ case "$SUB" in
   connect)
     [ -n "$CHILD" ] || { echo "ipsec-vpn-root: connect needs a child" >&2; exit 64; }
     deploy_staging
+    # One tunnel at a time: bring down this plugin's other connections
+    # first. Two full tunnels would fight over the default route, and the
+    # bar only tracks the active profile. Tunnels we don't manage stay up.
+    for id in $(managed_ids); do
+      [ "$id" = "$CHILD" ] && continue
+      printf '%s' "$id" | grep -Eq "$CHILD_RE" || continue
+      swanctl --terminate --ike "$id" >/dev/null 2>&1 || true
+    done
     # XAUTH/EAP credentials come from the secrets block of the staged config,
     # so the exchange is fully non-interactive; 90s covers IKE + user auth.
     timeout 90 swanctl --initiate --child "$CHILD"

@@ -767,6 +767,30 @@ def service_state(what):
     return r.returncode == 0
 
 
+def system_files():
+    """(label, source in this checkout, installed path) for setup's files."""
+    return [
+        ("root helper", os.path.join(PLUGIN_DIR, "system", APP + "-root"), HELPER_PATH),
+        ("polkit policy", os.path.join(PLUGIN_DIR, "system", POLICY_NAME), POLICY_PATH),
+    ]
+
+
+def installed_state(src, dest):
+    """'ok', 'missing' or 'outdated' for one installed system file."""
+    try:
+        with open(dest, "rb") as f:
+            installed = f.read()
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return "ok"  # exists but unreadable: can't compare, don't nag
+    try:
+        with open(src, "rb") as f:
+            return "ok" if f.read() == installed else "outdated"
+    except OSError:
+        return "ok"
+
+
 def doctor():
     checks = []
 
@@ -780,12 +804,14 @@ def doctor():
     add(service_state("is-active"), "strongSwan service",
         "" if pkg_ok else "service state is unknown until the package is installed",
         optional=not pkg_ok, fix="ipsecctl setup")
-    helper_ok = os.path.exists(HELPER_PATH)
-    add(helper_ok, "root helper",
-        HELPER_PATH if helper_ok else f"missing: {HELPER_PATH}", fix="ipsecctl setup")
-    policy_ok = os.path.exists(POLICY_PATH)
-    add(policy_ok, "polkit policy",
-        POLICY_PATH if policy_ok else f"missing: {POLICY_PATH}", fix="ipsecctl setup")
+    # Installed copies must match this plugin's: after a plugin update the
+    # old helper would otherwise keep running (setup reinstalls them).
+    for label, src, dest in system_files():
+        state = installed_state(src, dest)
+        add(state == "ok", label,
+            {"ok": dest, "missing": f"missing: {dest}",
+             "outdated": f"out of date (plugin updated): {dest}"}[state],
+            fix="ipsecctl setup")
 
     store_ok, profiles = False, {}
     try:

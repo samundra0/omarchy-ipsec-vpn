@@ -54,6 +54,9 @@ Panel {
   // open the doctor is re-polled so the Setup section clears by itself.
   property bool firstRunChecked: false
   property bool settingUp: false
+  // The panel's Flickable, for the editor Component (which cannot see the
+  // content's ids).
+  property var flick: null
 
   readonly property string castState: String(status.state || "idle")
   readonly property bool connected: castState === "active" && status.connected === true
@@ -184,6 +187,20 @@ Panel {
 
   function runSetup() { runAction(["setup", "--terminal"]); settingUp = true }
   function runUninstall() { runAction(["uninstall", "--terminal"]) }
+
+  // Keep a focused control visible in the scrolling panel (Tab through the
+  // editor walks off the bottom of the screen otherwise).
+  function ensureVisible(item) {
+    var f = root.flick
+    if (!f || !item) return
+    var p = item.mapToItem(f.contentItem, 0, 0)
+    var pad = Style.space(12)
+    if (p.y - pad < f.contentY)
+      f.contentY = Math.max(0, p.y - pad)
+    else if (p.y + item.height + pad > f.contentY + f.height)
+      f.contentY = Math.min(Math.max(0, f.contentHeight - f.height),
+                            p.y + item.height + pad - f.height)
+  }
 
   function splitList(text) {
     return String(text || "").split(",").map(function(x) { return x.trim() })
@@ -468,11 +485,24 @@ Panel {
       onActivateRequested: if (root.cursorActive) root.activateSelected()
       onCloseRequested: root.close()
 
+      // The shell caps the card at the screen height, so a long editor (with
+      // Advanced open) must scroll; same pattern as Omarchy's tailscale panel.
+      Flickable {
+        id: panelFlick
+        anchors.fill: parent
+        contentWidth: width
+        contentHeight: column.implicitHeight
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        flickableDirection: Flickable.VerticalFlick
+        interactive: contentHeight > height
+        QQC.ScrollBar.vertical: QQC.ScrollBar { policy: QQC.ScrollBar.AsNeeded }
+        Component.onCompleted: root.flick = panelFlick
+        Component.onDestruction: if (root.flick === panelFlick) root.flick = null
+
       Column {
         id: column
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.top: parent.top
+        width: panelFlick.width
         spacing: Style.space(12)
 
         // ---------- Hero: state + big connect/disconnect ----------
@@ -802,6 +832,16 @@ Panel {
             radius: Style.cornerRadius
             color: row.selected ? Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.08) : "transparent"
 
+            // Clicking the name makes the profile active without connecting.
+            // Not while connected: the bar tracks the active profile, so
+            // switching it would show a live tunnel as disconnected.
+            MouseArea {
+              anchors.fill: rowContent
+              enabled: !row.isActive && !root.connected && !root.busy
+              cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+              onClicked: root.runAction(["select", String(row.modelData.id)])
+            }
+
             Column {
               id: rowContent
               anchors.left: parent.left
@@ -896,6 +936,7 @@ Panel {
         }
 
       }
+      }
     }
   }
 
@@ -932,7 +973,14 @@ Panel {
         text: (root.showAdvanced ? "\u{F0140}  " : "\u{F0142}  ") + strings.t("editor.advanced")
         foreground: root.bar.foreground
         fontFamily: root.bar.fontFamily
-        onClicked: root.showAdvanced = !root.showAdvanced
+        onClicked: {
+          root.showAdvanced = !root.showAdvanced
+          // Bring the opened section into view; it sits at the end.
+          if (root.showAdvanced && root.flick) Qt.callLater(function() {
+            var f = root.flick
+            if (f) f.contentY = Math.max(0, f.contentHeight - f.height)
+          })
+        }
       }
       Column {
         visible: root.showAdvanced
@@ -1044,6 +1092,7 @@ Panel {
         font.pixelSize: Style.font.body
         echoMode: password ? TextInput.Password : TextInput.Normal
         placeholderText: placeholder
+        onActiveFocusChanged: if (activeFocus) root.ensureVisible(field)
         onTextChanged: {
           // The instance ids (fName, fPsk, ...) only exist at the call
           // site, so the component maps its own fieldKey to the draft.
@@ -1107,6 +1156,19 @@ Panel {
       anchors.right: parent.right
       anchors.verticalCenter: parent.verticalCenter
       foreground: root.bar.foreground
+      // ToggleSwitch is controlled: it only emits toggled() and the owner
+      // flips `checked` (Ui/ToggleSwitch.qml). Without this, clicks did
+      // nothing. The save button reads the live value through `checked`.
+      onToggled: checked = !checked
+    }
+    // The label toggles too, like a native checkbox row.
+    MouseArea {
+      anchors.left: parent.left
+      anchors.right: togglerowSwitch.left
+      anchors.top: parent.top
+      anchors.bottom: parent.bottom
+      cursorShape: Qt.PointingHandCursor
+      onClicked: togglerowSwitch.checked = !togglerowSwitch.checked
     }
   }
 }

@@ -250,6 +250,29 @@ class SetupAndUninstall(unittest.TestCase):
         keys = [k for k, _, _ in self.ctl.setup_steps(False, False, "alice", "/home/alice")]
         self.assertEqual(keys[:2], ["package", "service"])
 
+    def test_installed_state(self):
+        d = tempfile.mkdtemp(dir=self.tmp.name)
+        src, dest = os.path.join(d, "src"), os.path.join(d, "dest")
+        with open(src, "w") as f:
+            f.write("v2")
+        self.assertEqual(self.ctl.installed_state(src, dest), "missing")
+        with open(dest, "w") as f:
+            f.write("v1")
+        self.assertEqual(self.ctl.installed_state(src, dest), "outdated")
+        with open(dest, "w") as f:
+            f.write("v2")
+        self.assertEqual(self.ctl.installed_state(src, dest), "ok")
+
+    def test_helper_connect_brings_other_tunnels_down(self):
+        # One tunnel at a time, inside the same privileged call: the
+        # connect branch terminates the other managed ids before initiate.
+        with open(os.path.join(ROOT, "system", "ipsec-vpn-root")) as f:
+            helper = f.read()
+        branch = helper.split("  connect)")[1].split(";;")[0]
+        self.assertIn('[ "$id" = "$CHILD" ] && continue', branch)
+        self.assertLess(branch.index("--terminate --ike"),
+                        branch.index("--initiate --child"))
+
     def test_sudoers_entry_is_validated_and_read_only(self):
         cmds = [c for _, _, c in self.ctl.setup_steps(True, True, "alice", "/home/alice")]
         sudoers = [c for c in cmds if "sudoers" in c][0]
