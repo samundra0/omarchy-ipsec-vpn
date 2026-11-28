@@ -1,0 +1,144 @@
+#!/bin/sh
+# ipsec-vpn-root: root helper for the IPsec VPN Omarchy plugin (pkexec/polkit).
+#
+# Invoked as: ipsec-vpn-root <home> <sub> [child]
+#   <home>   the invoking user's home directory (pkexec strips the environment,
+#            so it is passed explicitly rather than read from HOME)
+#   <sub>    status | connect | disconnect | deploy | service | undeploy
+#   [child]  swanctl connection id for connect/disconnect
+#
+# Only the polkit-annotated program path reaches this file, and the helper is
+# the only place argv is consumed: sub is a fixed whitelist, child a strict
+# identifier, home a home-shaped path. Subcommands that change state take a
+# password through polkit; `status` is read-only and additionally allowed
+# passwordless via /etc/sudoers.d/ipsec-vpn (installed by `ipsecctl setup`).
+
+set -eu
+
+HOME_DIR=${1:-}
+SUB=${2:-}
+CHILD=${3:-}
+
+# SUB is validated by the case whitelist below; CHILD and HOME are
+# regex-checked. (Profile ids are limited to 32 chars by ipsecctl's
+# IDENT_RE, which this limit matches.)
+CHILD_RE='^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$'
+# No trailing slash, no embedded paths: /home/<user> or /root, that's all.
+HOME_RE='^/home/[^/]+$|^/root$'
+
+case "$SUB" in
+  status|connect|disconnect|deploy|service|undeploy) ;;
+  *) echo "ipsec-vpn-root: unknown subcommand: $SUB" >&2; exit 64 ;;
+esac
+if ! printf '%s' "$HOME_DIR" | grep -Eq "$HOME_RE"; then
+  echo "ipsec-vpn-root: home does not look like a home directory: $HOME_DIR" >&2
+  exit 64
+fi
+if [ -n "$CHILD" ] && ! printf '%s' "$CHILD" | grep -Eq "$CHILD_RE"; then
+  echo "ipsec-vpn-root: bad child id: $CHILD" >&2
+  exit 64
+fi
+
+# The stock /etc/swanctl/swanctl.conf does `include conf.d/*.conf`: it reads
+# the top level of conf.d only, never a subdirectory. So our configs are
+# flat files there, prefixed so `deploy` never touches anyone else's.
+CONF_DIR=/etc/swanctl/conf.d
+CONF_PREFIX=ipsec-vpn-
+STAGING="$HOME_DIR/.config/ipsec-vpn/swanctl.d"
+
+run_service() {
+  if systemctl is-active strongswan >/dev/null 2>&1; then
+    return 0
+  fi
+  echo "ipsec-vpn-root: starting strongswan" >&2
+  systemctl start strongswan
+}
+
+# Copy the user-staged swanctl configs into the root-owned tree and load them.
+deploy_staging() {
+  mkdir -p "$CONF_DIR"
+  # Replace our configs only; other swanctl conf.d entries stay untouched.
+  rm -f "$CONF_DIR"/"$CONF_PREFIX"*.conf
+  if [ -d "$STAGING" ]; then
+    for conf in "$STAGING"/*.conf; do
+      [ -e "$conf" ] || continue
+      # Regular files only: a symlink planted in the staging dir must not
+      # make root copy some other file into /etc.
+      [ -f "$conf" ] && [ ! -L "$conf" ] || continue
+      name=$(basename "$conf" .conf)
+      printf '%s' "$name" | grep -Eq "$CHILD_RE" || continue
+      install -m 0600 -o root -g root "$conf" "$CONF_DIR/$CONF_PREFIX$name.conf"
+    done
+  fi
+  run_service
+  swanctl --load-all
+}
+
+# Connection ids of the configs we manage (the staged ones).
+managed_ids() {
+  if [ -d "$STAGING" ]; then
+    for conf in "$STAGING"/*.conf; do
+      [ -e "$conf" ] || continue
+      basename "$conf" .conf
+    done
+  fi
+}
+
+case "$SUB" in
+  status)
+    # Read-only. Exit 3 when the service is down so the caller can show a
+    # "start the service" hint instead of a stack of parse errors.
+    # `--raw` is the stable key=value format the parser expects; the
+    # fallback is for builds that predate it.
+    if ! systemctl is-active strongswan >/dev/null 2>&1; then
+      echo "strongswan service is not running"
+      exit 3
+    fi
+    swanctl --list-sas --raw || swanctl --list-sas || exit $?
+    ;;
+  connect)
+    [ -n "$CHILD" ] || { echo "ipsec-vpn-root: connect needs a child" >&2; exit 64; }
+    deploy_staging
+    # XAUTH/EAP credentials come from the secrets block of the staged config,
+    # so the exchange is fully non-interactive; 90s covers IKE + user auth.
+    timeout 90 swanctl --initiate --child "$CHILD"
+    ;;
+  disconnect)
+    if ! systemctl is-active strongswan >/dev/null 2>&1; then
+      exit 0
+    fi
+    # Terminate only the connections we manage, so a tunnel we do not own
+    # is left alone.
+    if [ -n "$CHILD" ]; then
+      ids="$CHILD"
+    else
+      ids=$(managed_ids)
+    fi
+    [ -n "$ids" ] || exit 0
+    rc=0
+    for id in $ids; do
+      printf '%s' "$id" | grep -Eq "$CHILD_RE" || continue
+      # Terminate the whole IKE SA (and its child SAs); a child-only
+      # terminate would leave an idle IKE SA up that status still shows.
+      # "no matching SAs" (not connected) is not an error here.
+      out=$(swanctl --terminate --ike "$id" 2>&1) || case "$out" in
+        *"no matching"*|*"not found"*) ;;
+        *) echo "$out" >&2; rc=1 ;;
+      esac
+    done
+    exit $rc
+    ;;
+  deploy)
+    deploy_staging
+    ;;
+  service)
+    systemctl enable strongswan
+    systemctl start strongswan
+    ;;
+  undeploy)
+    rm -f "$CONF_DIR"/"$CONF_PREFIX"*.conf
+    if systemctl is-active strongswan >/dev/null 2>&1; then
+      swanctl --load-all || true
+    fi
+    ;;
+esac

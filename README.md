@@ -1,0 +1,149 @@
+# IPsec VPN for Omarchy
+
+Connect your Omarchy desktop to a company or home-lab **IPsec VPN** from a
+button in the bar: the Linux equivalent of FortiClient, Cisco VPN Client,
+GlobalProtect's IPsec mode or the macOS "Cisco IPSec" VPN type. It is built on
+[strongSwan](https://strongswan.org) (`swanctl`); the panel only draws what the
+helper reports.
+
+- **Profiles**: as many gateways as you like; the active one is remembered.
+- **One click** to connect or disconnect. The bar icon lights up while the
+  tunnel is up; the panel shows the address you were given and traffic.
+- **Asks for what it needs**: username, password and a **one-time code**
+  (FortiToken, Google Authenticator, RSA, Duo passcode…) at connect time,
+  so nothing has to be saved if you'd rather not.
+- **Sets itself up**: one terminal, one password.
+- **Uninstalls cleanly**, undoing exactly what setup changed.
+
+## Which VPNs work
+
+Remote-access ("dial-up", "road warrior", "mobile client") IPsec with:
+
+| Login | Typical gateways |
+|---|---|
+| **IKEv1 + pre-shared key + XAUTH** (username/password) | FortiGate (FortiClient IPsec), Cisco ASA / IOS (EasyVPN, "Cisco IPSec"), SonicWall, Sophos, WatchGuard, Juniper, pfSense / OPNsense mobile clients, MikroTik |
+| **IKEv1 + pre-shared key** only | the same, for tunnels without a user login |
+| **IKEv2 + pre-shared key + EAP-MSCHAPv2** | strongSwan / pfSense / OPNsense / MikroTik IKEv2 servers that authenticate themselves with a PSK |
+
+Two-factor setups that take the code **appended to the password** work
+(that's how FortiGate, most RADIUS/OTP servers and Duo's passcode mode do it).
+
+Not supported (yet): certificate login, IKEv2 with a gateway certificate,
+L2TP/IPsec, site-to-site tunnels, SSL VPNs (FortiClient SSL, AnyConnect,
+GlobalProtect SSL: use `openfortivpn` / `openconnect` for those).
+
+## Install
+
+```sh
+omarchy plugin add https://github.com/samundra0/omarchy-ipsec-vpn --enable
+```
+
+A terminal opens by itself and runs setup; enter your password when it asks.
+When it says **Ready**, you're done. If you closed it, open the VPN icon in the
+bar and press **Run setup**, or run
+`~/.config/omarchy/plugins/ipsec.panel/ipsecctl setup`.
+
+From a clone: `bin/install`.
+
+### What setup changes
+
+| What | Where |
+|---|---|
+| strongSwan, **only if it isn't installed** | `pacman -S strongswan` |
+| strongSwan service, **only if it isn't enabled** | `systemctl enable --now strongswan` |
+| Root helper (connect, disconnect, status; nothing else) | `/usr/local/libexec/ipsec-vpn/ipsec-vpn-root` |
+| polkit policy, so the password prompt reads "IPsec VPN wants to…" | `/usr/share/polkit-1/actions/io.github.samundra0.ipsecvpn.policy` |
+| sudoers entry: passwordless **status reads only**, so the bar can poll | `/etc/sudoers.d/ipsec-vpn` (checked with `visudo` first) |
+
+Each change is recorded in `~/.local/share/ipsec-vpn/setup.json` as soon as it
+is made, so uninstall can undo exactly those and nothing else.
+
+## Use
+
+1. Click the VPN icon in the bar, then **Add profile**.
+2. Fill in the **gateway** and **pre-shared key**. Leave username and password
+   blank to be asked each time. Turn on **Two-factor** if your VPN wants a
+   one-time code.
+3. Open **Advanced** if your gateway needs something other than the defaults
+   (see [Gateway notes](#gateway-notes)).
+4. **Save**, then **Connect**. Approve the password prompt.
+
+Right-click the bar icon to disconnect. Keyboard: arrows move between
+profiles, Enter connects, Esc closes.
+
+### Gateway notes
+
+Defaults: IKEv1 main mode, AES-256/128 with SHA-256, DH group 14
+(`modp2048`), PFS on, NAT-T on, the gateway assigns your address (mode config),
+all traffic through the tunnel. Match these to the gateway's phase 1 / phase 2
+settings in **Advanced**:
+
+| Gateway | Usually needs |
+|---|---|
+| FortiGate | DH group from the tunnel's phase 1 (FortiClient profiles are often `modp1536` = group 5). **Aggressive mode** if the tunnel has a peer ID; put that ID in **Local IKE ID**. Two-factor for FortiToken. |
+| Cisco ASA / IOS (EasyVPN) | **Aggressive mode**; **Local IKE ID** = the group name, **Pre-shared key** = the group password. Often `aes256-sha1`, `modp1024` on older boxes. |
+| pfSense / OPNsense (IKEv1 mobile) | Whatever the Mobile Clients phase 1 says; main mode with XAUTH by default. |
+| IKEv2 servers | Turn on **IKEv2**; the PSK must be the one the server authenticates with. |
+
+**Split tunnel**: turn off *Route everything through the tunnel* and list the
+networks (`10.0.0.0/8, 192.168.10.0/24`).
+
+## Troubleshooting
+
+When a connect fails, the panel shows the cause from strongSwan. The full output
+of the last action is in `~/.local/state/ipsec-vpn/last-action.log`; live
+detail with `sudo journalctl -fu strongswan`.
+
+| Error | Meaning |
+|---|---|
+| `NO_PROPOSAL_CHOSEN` / `no acceptable proposal` | Phase 1 or 2 algorithms or DH group don't match: fix them in **Advanced**. |
+| `AUTHENTICATION_FAILED` before the login | Wrong pre-shared key or Local IKE ID; or the gateway wants aggressive mode. |
+| XAuth failed | Wrong username/password/code. |
+| Timeout, no answer | Gateway unreachable, UDP 500/4500 blocked, or a wrong gateway address. |
+
+Several failed attempts in a row can get your address temporarily blocked by
+the gateway.
+
+## State and secrets
+
+- `~/.config/ipsec-vpn/profiles.json` (0600): profiles, including the
+  pre-shared key and any saved password.
+- `~/.config/ipsec-vpn/swanctl.d/` (0600): the strongSwan configs, written at
+  connect.
+- `/etc/swanctl/conf.d/ipsec-vpn-<id>.conf` (0600, root): the loaded copies.
+  Only files with this prefix are ever touched, so other strongSwan tunnels
+  on the machine are left alone.
+
+## Uninstall
+
+**Uninstall…** at the bottom of the panel opens a terminal that lists every
+step and asks first. Or:
+
+```sh
+~/.config/omarchy/plugins/ipsec.panel/bin/uninstall --dry-run   # just show the steps
+~/.config/omarchy/plugins/ipsec.panel/bin/uninstall
+```
+
+It disconnects and unloads this plugin's tunnels, removes the root helper,
+polkit policy and sudoers entry, turns the strongSwan service off **only if
+setup turned it on**, removes strongSwan **only if setup installed it** (with
+`pacman -Rsu`, and never when another package needs it), deletes profiles,
+logs and the setup record, and removes the plugin from the bar.
+
+`--keep-profiles` keeps `~/.config/ipsec-vpn`; `--all-packages` also removes
+a strongSwan you had installed before.
+
+## Development
+
+```sh
+bin/test                      # unit tests, no network, no root
+omarchy plugin validate .
+bin/install                   # copy into the shell and restart it
+```
+
+`ipsecctl` is Python 3, standard library only. See `AGENTS.md` for the
+architecture and the traps.
+
+## License
+
+MIT.

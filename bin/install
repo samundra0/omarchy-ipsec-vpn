@@ -1,0 +1,38 @@
+#!/bin/sh
+# Install this checkout into the Omarchy shell (development, or installing
+# from a local clone). Everyone else uses
+#   omarchy plugin add https://github.com/samundra0/omarchy-ipsec-vpn --enable
+# which clones into the same place. Either way, the first time the panel
+# loads it opens a terminal that runs `ipsecctl setup` (strongSwan, root
+# helper, polkit policy); setup records what it changed for bin/uninstall.
+# The shell refuses symlinked plugins, so the files are copied.
+set -eu
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+ID=ipsec.panel
+DEST="$HOME/.config/omarchy/plugins/$ID"
+
+omarchy plugin validate "$ROOT"
+
+mkdir -p "$DEST"
+for f in ipsecctl Panel.qml manifest.json LICENSE README.md; do
+  cp "$ROOT/$f" "$DEST/$f"
+done
+for d in i18n system bin; do
+  rm -rf "$DEST/$d"
+  cp -r "$ROOT/$d" "$DEST/$d"
+done
+chmod +x "$DEST/ipsecctl" "$DEST/bin/"*
+
+omarchy-shell -q shell rescanPlugins
+if ! omarchy plugin list --json | python3 -c 'import json,sys; sys.exit(0 if any(p["id"]=="'"$ID"'" and p["enabled"] for p in json.load(sys.stdin)) else 1)'; then
+  omarchy plugin enable "$ID" right || true
+fi
+
+# The shell caches a plugin's QML in memory: its hot reload and even
+# disable/enable keep running the old Panel.qml. Only a shell restart loads
+# the new one. --no-restart skips it (ipsecctl changes need no restart).
+if [ "${1:-}" != "--no-restart" ]; then
+  omarchy restart shell >/dev/null 2>&1 || echo "Restart the shell to load the new panel: omarchy restart shell"
+fi
+echo "Installed IPsec VPN to $DEST"
+echo "Setup opens in a terminal the first time the panel loads (or run: $DEST/ipsecctl setup)."

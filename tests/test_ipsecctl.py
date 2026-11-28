@@ -1,0 +1,615 @@
+#!/usr/bin/env python3
+"""Unit tests for the pure-Python core of ipsecctl (run with bin/test).
+
+Covers the logic that must be right without a live strongSwan: profile
+normalization, swanctl config rendering, and parsing `swanctl --list-sas
+--raw` output.
+"""
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def load_ctl(config_home, state_home):
+    """Import ipsecctl with the XDG dirs pointed at a sandbox.
+
+    The module computes its path constants at import time, so each test
+    that touches the store gets a fresh module.
+    """
+    os.environ["XDG_CONFIG_HOME"] = config_home
+    os.environ["XDG_STATE_HOME"] = state_home
+    os.environ["XDG_DATA_HOME"] = os.path.join(os.path.dirname(state_home), "data")
+    name = f"ipsecctl_{abs(hash((config_home, state_home)))}"
+    spec = importlib.util.spec_from_loader(
+        name, importlib.machinery.SourceFileLoader(name, os.path.join(ROOT, "ipsecctl")))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+BASE = {
+    "id": "corp",
+    "name": "Corp",
+    "gateway": "203.0.113.10",
+    "localId": "branch",
+    "psk": "secret-psk",
+    "user": "alice",
+    "pass": "pw",
+    "token": "",
+    "ike": 1,
+    "dh": "modp2048",
+    "phase1": ["aes128-sha256", "aes256-sha256"],
+    "esp": ["aes128-sha256", "aes256-sha256"],
+    "pfs": True,
+    "natT": True,
+    "modeCfg": True,
+    "fullTunnel": True,
+    "remoteNets": [],
+    "dnsServer": "",
+    "rekeyIke": 86400,
+    "rekeyEsp": 43200,
+    "dpdDelay": 300,
+}
+
+
+class Normalize(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.ctl = load_ctl(os.path.join(cls.tmp.name, "c"), os.path.join(cls.tmp.name, "s"))
+
+    def test_derives_id_from_name(self):
+        p = dict(BASE, id="", name="Head Office VPN", gateway="203.0.113.10")
+        self.assertEqual(self.ctl.normalize_profile(p)["id"], "head-office-vpn")
+
+    def test_derives_id_from_gateway(self):
+        p = dict(BASE, id="", name="", gateway="203.0.113.10")
+        self.assertEqual(self.ctl.normalize_profile(p)["id"], "203-0-113-10")
+
+    def test_rejects_bad_gateway(self):
+        with self.assertRaises(SystemExit):
+            self.ctl.normalize_profile(dict(BASE, gateway="203.0.113.10 extra"))
+
+    def test_rejects_bad_dh_group(self):
+        with self.assertRaises(SystemExit):
+            self.ctl.normalize_profile(dict(BASE, gateway="203.0.113.10",
+                                            dh="modp"))
+
+    def test_defaults_are_generic_remote_access(self):
+        # A profile made from scratch: IKEv1 main mode, DH 14, PFS, NAT-T,
+        # mode config, full tunnel; vendor specifics are opt-in.
+        p = self.ctl.normalize_profile({"gateway": "203.0.113.10"})
+        self.assertEqual(p["dh"], "modp2048")
+        self.assertEqual(p["ike"], 1)
+        self.assertFalse(p["aggressive"])
+        self.assertTrue(p["pfs"])
+        self.assertTrue(p["natT"])
+        self.assertTrue(p["modeCfg"])
+        self.assertTrue(p["fullTunnel"])
+        self.assertEqual(p["rekeyIke"], 86400)
+
+    def test_rejects_bad_proposal(self):
+        with self.assertRaises(SystemExit):
+            self.ctl.normalize_profile(dict(BASE, phase1=["aes256-sha256; rm"]))
+
+    def test_proposals_are_lowercased(self):
+        p = self.ctl.normalize_profile(dict(BASE, esp=["AES256-SHA1"]))
+        self.assertEqual(p["esp"], ["aes256-sha1"])
+
+
+class Render(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.ctl = load_ctl(os.path.join(cls.tmp.name, "c"), os.path.join(cls.tmp.name, "s"))
+
+    def test_pfs_on_uses_dh_esp_proposals(self):
+        # PFS on: each ESP base carries the DH group (FortiOS PFS=modp2048);
+        # a mixed DH+none list only adds proposals a FortiGate never picks.
+        text = self.ctl.render_profile(dict(BASE, pfs=True))
+        self.assertIn("esp_proposals = aes128-sha256-modp2048, aes256-sha256-modp2048", text)
+        self.assertNotIn("aes128-sha256-none", text)
+        # Phase 1 always carries the DH group.
+        self.assertIn("proposals = aes128-sha256-modp2048, aes256-sha256-modp2048", text)
+
+    def test_no_pfs_has_no_dh_group_in_esp(self):
+        text = self.ctl.render_profile(dict(BASE, pfs=False))
+        self.assertIn("esp_proposals = aes128-sha256-none, aes256-sha256-none", text)
+        # The IKE phase 1 still negotiates a DH group.
+        self.assertIn("proposals = aes128-sha256-modp2048, aes256-sha256-modp2048", text)
+
+    def test_ikev1_xauth_layout_matches_strongswan(self):
+        text = self.ctl.render_profile(BASE)
+        self.assertIn("version = 1", text)
+        # Auth blocks are flat siblings, per strongSwan's test-suite configs.
+        # xauth_id pins the XAUTH exchange to the user: without it charon
+        # (ikev1/tasks/xauth.c) would look up the XAUTH secret under the
+        # IKE identity (branch here) and the login fails.
+        self.assertIn("local-xauth {\n      auth = xauth\n"
+                      "      xauth_id = alice\n    }", text)
+        self.assertIn("id = branch", text)
+        # Secrets: safe words render bare; _q() is the single quoting rule.
+        self.assertIn("    secret = secret-psk", text)
+        self.assertIn("xauth-corp {", text)
+        # Connection-level attributes.
+        self.assertIn("dpd_delay = 300", text)
+        # IKEv1 phase-1 lifetime is reauthentication, not key rekeying.
+        self.assertIn("reauth_time = 86400", text)
+        # No mode_cfg key in swanctl.conf; vips alone requests the address.
+        self.assertNotIn("mode_cfg", text)
+        self.assertIn("vips = 0.0.0.0", text)
+        self.assertNotIn("main_mode", text)
+        # Mode-config client: local selection is dynamic.
+        self.assertIn("local_ts = dynamic", text)
+
+    def test_ike_secret_omits_id_without_localid(self):
+        # No localId: the connection's local identity is our own address,
+        # so the ike secret carries no id and applies to every identity
+        # of the connection (upstream xauth-psk test's ike-group secret).
+        text = self.ctl.render_profile(dict(BASE, localId=""))
+        ike = text.split("ike-corp {")[1].split("}")[0]
+        self.assertNotIn("id = ", ike)
+        psk = text.split("local-psk {")[1].split("}")[0]
+        self.assertNotIn("id = ", psk)
+
+    def test_ikev2_uses_rekey_time(self):
+        p = dict(BASE, ike=2, user="u", phase1=["aes256-sha256"], esp=["aes256-sha256"])
+        p["pass"] = "p"
+        text = self.ctl.render_profile(p)
+        self.assertIn("rekey_time = 86400", text)
+        self.assertNotIn("reauth_time", text)
+
+    def test_mfa_token_is_appended_to_xauth_secret(self):
+        # FortiGate takes the last six digits of the XAUTH secret as the
+        # FortiToken code and the remainder as the password, so the code
+        # is appended with no separator (Fortinet tip 180854).
+        text = self.ctl.render_profile(dict(BASE, token="123456"))
+        # pw123456 is a safe word (alnum), so swanctl renders it bare.
+        self.assertIn("secret = pw123456", text)
+        self.assertNotIn("secret = \"pw 123456\"", text)
+
+    def test_no_token_no_dangling_space(self):
+        text = self.ctl.render_profile(BASE)
+        self.assertIn("    secret = pw\n", text)
+
+    def test_mfa_disables_scheduled_ikev1_reauth(self):
+        # A rotating FortiToken code is baked into the XAUTH secret; a
+        # timed reauth would fail on the stale code (strongSwan docs:
+        # reauth_time 0 = disabled, gateway lifetime drives renewal).
+        text = self.ctl.render_profile(dict(BASE, mfa=True))
+        self.assertIn("reauth_time = 0", text)
+
+    def test_no_mfa_keeps_scheduled_reauth(self):
+        text = self.ctl.render_profile(BASE)
+        self.assertIn("reauth_time = 86400", text)
+
+    def test_password_trailing_space_is_preserved(self):
+        # A trailing space in the XAUTH password is intentional; the
+        # quoted swanctl value keeps it (no .strip() anywhere).
+        p = dict(BASE)
+        p["pass"] = "pw "
+        text = self.ctl.render_profile(p)
+        self.assertIn('secret = "pw "', text)
+
+    def test_start_action_is_a_child_option(self):
+        # swanctl.conf(5) only knows children.<child>.start_action; at
+        # connection level swanctl logs "unknown option: start_action,
+        # config discarded" and the tunnel cannot load (seen live).
+        text = self.ctl.render_profile(BASE)
+        conn_level = text.split("children {")[0]
+        self.assertNotIn("start_action", conn_level)
+        child = text.split("children {")[1]
+        self.assertIn("        start_action = none\n", child)
+
+    def test_aggressive_mode(self):
+        text = self.ctl.render_profile(dict(BASE, aggressive=True))
+        self.assertIn("    aggressive = yes\n", text)
+        self.assertNotIn("aggressive", self.ctl.render_profile(BASE))
+
+    def test_aggressive_ignored_for_ikev2(self):
+        p = dict(BASE, ike=2, aggressive=True)
+        self.assertNotIn("aggressive", self.ctl.render_profile(p))
+
+    def test_ikev2_single_eap_round_and_eap_secret(self):
+        # IKEv2 clients authenticate with one EAP round; a PSK round in
+        # front of it would be RFC 4739 multiple auth, which most
+        # gateways reject. The password lives in an eap- secret.
+        text = self.ctl.render_profile(dict(BASE, ike=2))
+        self.assertIn("auth = eap-mschapv2", text)
+        self.assertIn("eap_id = alice", text)
+        self.assertNotIn("local-psk", text)
+        self.assertNotIn("xauth", text)
+        self.assertIn("  eap-corp {\n    id = alice\n    secret = pw\n", text)
+        # The gateway still authenticates with the PSK.
+        self.assertIn("ike-corp {", text)
+
+    def test_ikev2_without_user_is_psk_only(self):
+        text = self.ctl.render_profile(dict(BASE, ike=2, user=""))
+        self.assertIn("local-psk {", text)
+        self.assertNotIn("eap", text)
+
+
+class SetupAndUninstall(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.ctl = load_ctl(os.path.join(cls.tmp.name, "c"), os.path.join(cls.tmp.name, "s"))
+
+    def test_setup_skips_what_is_already_there(self):
+        keys = [k for k, _, _ in self.ctl.setup_steps(True, True, "alice", "/home/alice")]
+        self.assertNotIn("package", keys)
+        self.assertNotIn("service", keys)
+        keys = [k for k, _, _ in self.ctl.setup_steps(False, False, "alice", "/home/alice")]
+        self.assertEqual(keys[:2], ["package", "service"])
+
+    def test_sudoers_entry_is_validated_and_read_only(self):
+        cmds = [c for _, _, c in self.ctl.setup_steps(True, True, "alice", "/home/alice")]
+        sudoers = [c for c in cmds if "sudoers" in c][0]
+        self.assertIn("visudo -cqf", sudoers)
+        # Exactly one command, the read-only status subcommand.
+        self.assertIn("NOPASSWD: /usr/local/libexec/ipsec-vpn/ipsec-vpn-root "
+                      "/home/alice status", sudoers)
+        # Validation happens before the file goes live.
+        self.assertLess(sudoers.index("visudo"), sudoers.index("install -o root"))
+
+    @staticmethod
+    def nobody_needs(pkg, removing):
+        return ([], [])
+
+    def plan(self, record, opts=None, present=None, required=None):
+        present = present if present is not None else {
+            "helper": True, "system": True, "config": True, "state": True,
+            "data": True, "plugin": True}
+        return self.ctl.uninstall_plan(record, opts or {}, present,
+                                       required or self.nobody_needs)
+
+    def test_uninstall_undoes_exactly_what_setup_recorded(self):
+        steps = self.plan({"packages": ["strongswan"], "serviceEnabled": True,
+                           "files": True})
+        text = "\n".join(d + " :: " + (c or "") for d, c in steps)
+        self.assertIn("disconnect", text)
+        self.assertIn("undeploy", text)
+        self.assertIn("sudo pacman -Rsu strongswan", text)
+        self.assertIn("disable --now strongswan", text)
+        self.assertIn("/etc/sudoers.d/ipsec-vpn", text)
+        self.assertIn("Delete profiles", text)
+        self.assertIn("Remove the plugin", text)
+        # Tunnels go down before the helper that does it is removed, and
+        # the service stops before its package is removed.
+        idx = lambda needle: next(i for i, (d, c) in enumerate(steps)
+                                  if needle in d + (c or ""))
+        self.assertLess(idx("undeploy"), idx("sudo rm -f"))
+        self.assertLess(idx("disable --now"), idx("pacman -Rsu"))
+
+    def test_preexisting_strongswan_is_kept(self):
+        steps = self.plan({"files": True})
+        text = "\n".join(d + (c or "") for d, c in steps)
+        self.assertNotIn("pacman", text)
+        self.assertNotIn("disable --now", text)
+
+    def test_all_packages_offers_preexisting_strongswan(self):
+        steps = self.plan({"files": True}, {"allPackages": True})
+        self.assertTrue(any(c and "pacman -Rsu strongswan" in c for _, c in steps))
+
+    def test_package_needed_by_others_is_kept(self):
+        steps = self.plan({"packages": ["strongswan"]},
+                          required=lambda p, r: (["networkmanager-strongswan"], []))
+        text = "\n".join(d + (c or "") for d, c in steps)
+        self.assertNotIn("pacman -Rsu", text)
+        self.assertIn("Keep strongswan: needed by networkmanager-strongswan", text)
+
+    def test_keep_profiles(self):
+        steps = self.plan({}, {"keepProfiles": True})
+        self.assertFalse(any("Delete profiles" in d for d, _ in steps))
+
+    def test_without_helper_configs_are_still_removed(self):
+        steps = self.plan({}, present={"helper": False})
+        self.assertIn("/etc/swanctl/conf.d/ipsec-vpn-*.conf", steps[0][1])
+
+
+class ParseSas(unittest.TestCase):
+    """Both `swanctl --list-sas` forms: the raw key=value shape strongSwan's
+    own test suite asserts (xauth-psk evaltest.dat), and the default
+    human-readable shape per src/swanctl/commands/list_sas.c."""
+
+    RAW_SAS = (
+        "corp version=1 state=ESTABLISHED local-host=192.168.1.10 local-port=500 "
+        "local-id=branch remote-host=203.0.113.10 remote-port=500 remote-id=%any "
+        "encr-alg=AES_CBC encr-keysize=128 integ-alg=HMAC_SHA2_256_128 "
+        "dh-group=MODP_2048 "
+        "child-sas corp reqid=1 state=INSTALLED mode=TUNNEL "
+        "encr-alg=AES_CBC encr-keysize=128 "
+        "local-ts=[10.212.134.200/32] remote-ts=[0.0.0.0/0]"
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.ctl = load_ctl(os.path.join(cls.tmp.name, "c"), os.path.join(cls.tmp.name, "s"))
+
+    def test_idle_when_empty(self):
+        state = self.ctl.parse_sas("")
+        self.assertEqual(state["state"], "idle")
+        self.assertFalse(state["connected"])
+
+    def test_active_with_client_ip(self):
+        state = self.ctl.parse_sas(self.RAW_SAS, "corp")
+        self.assertEqual(state["state"], "active")
+        self.assertTrue(state["connected"])
+        self.assertEqual(state["clientIp"], "10.212.134.200")
+        self.assertEqual(state["remoteIp"], "203.0.113.10")
+        # No counters in the fixture: they stay null, panel hides traffic.
+        self.assertIsNone(state["bytesSent"])
+
+    def test_match_id_filters_other_tunnels(self):
+        # A box can run other strongSwan tunnels; only our connection id
+        # may light up the bar.
+        state = self.ctl.parse_sas(self.RAW_SAS, "other")
+        self.assertFalse(state["connected"])
+        state = self.ctl.parse_sas(self.RAW_SAS, "corp")
+        self.assertTrue(state["connected"])
+
+    def test_raw_byte_counters(self):
+        # The raw vici dump carries bytes-in/bytes-out on child SAs.
+        text = self.RAW_SAS + " bytes-in=456 bytes-out=123"
+        state = self.ctl.parse_sas(text, "corp")
+        self.assertTrue(state["connected"])
+        self.assertEqual(state["bytesRecv"], 456)
+        self.assertEqual(state["bytesSent"], 123)
+
+    def test_multiline_raw_block(self):
+        # Child-sas lines are indented beneath the connection line.
+        text = (
+            "corp version=1 state=ESTABLISHED local-host=192.168.1.10 "
+            "local-id=branch remote-host=203.0.113.10 remote-id=%any child-sas\n"
+            "  corp reqid=1 state=INSTALLED mode=TUNNEL "
+            "local-ts=[10.212.134.200/32] remote-ts=[0.0.0.0/0] "
+            "bytes-in=9 bytes-out=8\n"
+            "other version=1 state=ESTABLISHED remote-host=10.9.9.9 child-sas\n"
+            "  other reqid=2 state=INSTALLED mode=TUNNEL local-ts=[10.9.9.9/32]\n"
+        )
+        state = self.ctl.parse_sas(text, "corp")
+        self.assertTrue(state["connected"])
+        self.assertEqual(state["clientIp"], "10.212.134.200")
+        self.assertEqual(state["remoteIp"], "203.0.113.10")
+        self.assertEqual(state["bytesRecv"], 9)
+        # The second tunnel's counters must not leak in.
+        state = self.ctl.parse_sas(text, "other")
+        self.assertTrue(state["connected"])
+        self.assertEqual(state["clientIp"], "10.9.9.9")
+        self.assertEqual(state["bytesRecv"], None)
+
+    HUMAN_SAS = (
+        "corp: #4294967295, ESTABLISHED, IKEv1, 0x9a8b7c6d* 0x1c2d3e4f\n"
+        "  local  'branch' @ 192.168.1.10[4500]\n"
+        "  remote '' @ 203.0.113.10[4500]\n"
+        "  aes128/sha256_128/hmac(sha256)/modp1536\n"
+        "  corp: #4294967300, reqid 1, INSTALLED, TUNNEL-in-UDP, "
+        "esp:aes128/sha256_128/hmac(sha256)/modp1536\n"
+        "    installed 5s ago\n"
+        "    in  0xdeadbeef,      456 bytes,     10 packets\n"
+        "    out 0xfeedc0de,      123 bytes,      9 packets\n"
+        "    local  10.212.134.200/32\n"
+        "    remote 0.0.0.0/0\n"
+    )
+
+    def test_human_readable_with_match_id(self):
+        # The default (non-raw) form, per src/swanctl/commands/list_sas.c:
+        # the connection line reads "<conn>: #<uid>, <STATE>, IKEv<N>"
+        # (it is how match_id pinning works in this form too), the child
+        # header ends ", <STATE>, TUNNEL[-in-UDP], <proto>:", counters are
+        # "in  <spi>, <N> bytes" lines, selectors on "local <sel>" lines.
+        # The NAT-T mode string (TUNNEL-in-UDP) must not defeat the child
+        # state match.
+        state = self.ctl.parse_sas(self.HUMAN_SAS, "corp")
+        self.assertTrue(state["connected"])
+        self.assertEqual(state["ikeState"], "ESTABLISHED")
+        self.assertEqual(state["childState"], "INSTALLED")
+        self.assertEqual(state["clientIp"], "10.212.134.200")
+        self.assertEqual(state["remoteIp"], "203.0.113.10")
+        self.assertEqual(state["bytesRecv"], 456)
+        self.assertEqual(state["bytesSent"], 123)
+
+    def test_human_readable_ignores_other_tunnels(self):
+        state = self.ctl.parse_sas(self.HUMAN_SAS, "other")
+        self.assertFalse(state["connected"])
+        self.assertEqual(state["state"], "idle")
+
+    def test_rekey_lists_both_sas(self):
+        # During an IKE rekey the dump carries two SAs for one
+        # connection; the ESTABLISHED one must win over the old
+        # DELETING SA that precedes it.
+        text = (
+            "corp version=1 state=DELETING remote-host=203.0.113.10 child-sas\n"
+            "  corp reqid=1 state=DELETING mode=TUNNEL local-ts=[10.0.0.1/32]\n"
+            "corp version=1 state=ESTABLISHED remote-host=203.0.113.10 child-sas\n"
+            "  corp reqid=1 state=INSTALLED mode=TUNNEL "
+            "local-ts=[10.212.134.200/32]\n"
+        )
+        state = self.ctl.parse_sas(text, "corp")
+        self.assertTrue(state["connected"])
+        self.assertEqual(state["ikeState"], "ESTABLISHED")
+        self.assertEqual(state["clientIp"], "10.212.134.200")
+
+    def test_byte_counters_sum_across_child_sas(self):
+        # A split-tunnel client can hold several child SAs; the panel
+        # shows the total traffic of the kept block.
+        text = (
+            "corp version=1 state=ESTABLISHED remote-host=203.0.113.10 child-sas\n"
+            "  corp-a reqid=1 state=INSTALLED mode=TUNNEL "
+            "local-ts=[10.1.1.1/32] bytes-in=100 bytes-out=50\n"
+            "  corp-b reqid=2 state=INSTALLED mode=TUNNEL "
+            "local-ts=[10.1.1.2/32] bytes-in=30 bytes-out=7\n"
+        )
+        state = self.ctl.parse_sas(text, "corp")
+        self.assertTrue(state["connected"])
+        self.assertEqual(state["bytesRecv"], 130)
+        self.assertEqual(state["bytesSent"], 57)
+
+    def test_local_ts_multi_selector(self):
+        # A v4+v6 client carries two selectors; wildcards stay hidden.
+        text = (
+            "corp version=1 state=ESTABLISHED child-sas\n"
+            "  corp reqid=1 state=INSTALLED mode=TUNNEL "
+            "local-ts=[0.0.0.0/0 ::/0]\n"
+        )
+        state = self.ctl.parse_sas(text, "corp")
+        self.assertEqual(state["clientIp"], "")
+        text = (
+            "corp version=1 state=ESTABLISHED child-sas\n"
+            "  corp reqid=1 state=INSTALLED mode=TUNNEL "
+            "local-ts=[10.1.2.3/32 2001:db8::9/128]\n"
+        )
+        state = self.ctl.parse_sas(text, "corp")
+        self.assertEqual(state["clientIp"], "10.1.2.3")
+
+
+class SaveFlow(unittest.TestCase):
+    """The store round-trip, including the empty-id new-profile path."""
+
+    def run_main(self, ctl, argv, stdin=""):
+        # emit() ends every command with sys.exit, so main() raising
+        # SystemExit(0) is success, not failure.
+        old_argv, old_stdin = sys.argv, sys.stdin
+        sys.argv = ["fortivpnctl"] + argv
+        sys.stdin = io.StringIO(stdin)
+        out = io.StringIO()
+        try:
+            with redirect_stdout(out):
+                try:
+                    ctl.main()
+                except SystemExit as e:
+                    self.assertIn(e.code, (0, None), f"exit code {e.code}")
+            return json.loads(out.getvalue())
+        finally:
+            sys.argv, sys.stdin = old_argv, old_stdin
+
+    def test_save_json_and_new_profile_do_not_clobber(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        ctl = load_ctl(os.path.join(tmp.name, "c"), os.path.join(tmp.name, "s"))
+        out = self.run_main(ctl, [
+            "save", "--json",
+            json.dumps({"name": "corp", "gateway": "203.0.113.10",
+                        "localId": "branch", "psk": "x", "user": "u", "pass": "p"}),
+        ])
+        self.assertEqual(out["id"], "corp")
+        self.assertEqual(out["active"], "corp")
+        # A second profile with no id must not take over "corp".
+        out2 = self.run_main(ctl, [
+            "save", "--json",
+            json.dumps({"name": "test", "gateway": "10.0.0.1", "psk": "y"}),
+        ])
+        self.assertEqual(out2["id"], "test")
+        profiles = self.run_main(ctl, ["profiles"])
+        ids = {p["id"] for p in profiles["profiles"]}
+        self.assertIn("corp", ids)
+        self.assertIn("test", ids)
+        self.assertEqual(profiles["active"], "corp")
+
+    def test_derived_id_collision_gets_a_suffix(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        ctl = load_ctl(os.path.join(tmp.name, "c"), os.path.join(tmp.name, "s"))
+        out = self.run_main(ctl, [
+            "save", "--json",
+            json.dumps({"name": "corp", "gateway": "203.0.113.10", "psk": "x",
+                        "user": "u", "pass": "p"}),
+        ])
+        self.assertEqual(out["id"], "corp")
+        out2 = self.run_main(ctl, [
+            "save", "--json",
+            json.dumps({"name": "corp", "gateway": "10.0.0.2", "psk": "y",
+                        "user": "u", "pass": "p"}),
+        ])
+        # Same derived id, different profile: must not clobber the first.
+        self.assertEqual(out2["id"], "corp-2")
+
+    def test_connect_overrides_are_ephemeral(self):
+        # --user/--pass/--token shape this attempt's staged config only;
+        # the store keeps the saved credentials.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        ctl = load_ctl(os.path.join(tmp.name, "c"), os.path.join(tmp.name, "s"))
+        self.run_main(ctl, [
+            "save", "--json",
+            json.dumps({"name": "corp", "gateway": "203.0.113.10",
+                        "psk": "x", "user": "u", "pass": "p"}),
+        ])
+        calls = []
+        ctl.pkexec = lambda sub, *a: calls.append((sub, a)) or (0, "ok")
+        self.run_main(ctl, [
+            "connect", "corp",
+            "--user", "u2", "--pass", "p2", "--token", "123456"])
+        self.assertEqual(calls[0][0], "connect")
+        self.assertIn("corp", calls[0][1])
+        staged = open(os.path.join(tmp.name, "c", "ipsec-vpn",
+                                   "swanctl.d", "corp.conf")).read()
+        self.assertIn("xauth_id = u2", staged)
+        self.assertIn("secret = p2123456", staged)
+        profiles = self.run_main(ctl, ["profiles"])
+        p = [x for x in profiles["profiles"] if x["id"] == "corp"][0]
+        self.assertEqual(p["user"], "u")
+        self.assertEqual(p["pass"], "p")
+        self.assertEqual(p.get("token", ""), "")
+
+    def _store_with(self, **fields):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        ctl = load_ctl(os.path.join(tmp.name, "c"), os.path.join(tmp.name, "s"))
+        profile = {"name": "corp", "gateway": "203.0.113.10"}
+        profile.update(fields)
+        self.run_main(ctl, ["save", "--json", json.dumps(profile)])
+        calls = []
+        ctl.pkexec = lambda sub, *a: calls.append(sub) or (0, "ok")
+        return ctl, calls
+
+    def run_fail(self, ctl, argv):
+        old_argv = sys.argv
+        sys.argv = ["fortivpnctl"] + argv
+        out = io.StringIO()
+        try:
+            with redirect_stdout(out), self.assertRaises(SystemExit) as cm:
+                ctl.main()
+            self.assertEqual(cm.exception.code, 1)
+            return json.loads(out.getvalue())
+        finally:
+            sys.argv = old_argv
+
+    def test_connect_without_psk_fails_before_password_dialog(self):
+        ctl, calls = self._store_with(psk="", user="u")
+        out = self.run_fail(ctl, ["connect", "corp", "--pass", "p"])
+        self.assertEqual(out["missing"], "psk")
+        self.assertEqual(calls, [])
+
+    def test_connect_with_user_but_no_password_fails_early(self):
+        ctl, calls = self._store_with(psk="x", user="u")
+        out = self.run_fail(ctl, ["connect", "corp"])
+        self.assertEqual(out["missing"], "pass")
+        self.assertEqual(calls, [])
+
+    def test_summarize_error_keeps_the_cause(self):
+        ctl, _ = self._store_with(psk="x")
+        log = ("loaded xauth secret 'xauth-corp'\n"
+               "no authorities found, 0 unloaded\n"
+               "no pools found, 0 unloaded\n"
+               "loading shared secret failed: shared key data missing\n"
+               "loading connection 'corp' failed: unknown option: "
+               "start_action, config discarded\n"
+               "loaded 0 of 1 connections, 1 failed to load, 0 unloaded\n")
+        msg = ctl.summarize_error(log)
+        self.assertIn("shared key data missing", msg)
+        self.assertIn("unknown option: start_action", msg)
+        self.assertNotIn("no authorities", msg)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

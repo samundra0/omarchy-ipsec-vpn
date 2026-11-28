@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "id": "ipsec.panel",
+  "name": "IPsec VPN",
+  "version": "0.2.0",
+  "author": "Samundra Raj Bajracharya",
+  "license": "MIT",
+  "description": "Connect to remote-access IPsec VPN gateways (FortiGate, Cisco, Palo Alto, SonicWall, pfSense and others) from the Omarchy bar via strongSwan: IKEv1 PSK + XAUTH or IKEv2 EAP, optional one-time codes, profiles and live tunnel state.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "IPsec VPN",
+    "description": "Remote-access IPsec VPN tunnels: profiles, connect and disconnect, live state.",
+    "category": "Network",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "refreshSec": 30
+    },
+    "schema": [
+      {
+        "key": "refreshSec",
+        "type": "integer",
+        "label": "Status refresh interval (seconds)",
+        "min": 5,
+        "max": 600,
+        "step": 5,
+        "defaultValue": 30
+      }
+    ]
+  }
+}

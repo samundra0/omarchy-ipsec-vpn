@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Runtime state and secrets: never commit a real profile, key or config.
+profiles.json
+*.secrets
+*.conf
+!system/*.conf
+swanctl.d/
+*.log
+*.pem
+*.key
+*.p12
+*.pfx
+.env
+.env.*
+
+# Local agent notes (session logs for the author's other agents)
+CLAUDE-LOG.md
+*.local.md
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store

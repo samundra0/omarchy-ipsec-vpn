@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+  "http://www.freedesktop.org/standards/PolicyKit/1.0/policyconfig.dtd">
+<!-- IPsec VPN: one readable password prompt for all state-changing tunnel
+     actions. The read-only `status` subcommand is additionally allowed
+     passwordless via /etc/sudoers.d/ipsec-vpn, installed by ipsecctl setup. -->
+<policyconfig>
+  <vendor>IPsec VPN</vendor>
+  <vendor_url>https://github.com/samundra0/omarchy-ipsec-vpn</vendor_url>
+
+  <action id="io.github.samundra0.ipsecvpn.run">
+    <description>Manage the IPsec VPN tunnel</description>
+    <message>IPsec VPN wants to connect, disconnect or reload your VPN tunnel (strongSwan). Only the tunnel's own configuration is touched.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/ipsec-vpn/ipsec-vpn-root</annotate>
+  </action>
+</policyconfig>

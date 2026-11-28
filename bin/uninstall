@@ -1,0 +1,19 @@
+#!/bin/sh
+# Undo everything setup did and remove the plugin: disconnects and unloads
+# this plugin's tunnels, removes the root helper, polkit policy and sudoers
+# entry, turns the strongSwan service off and removes strongSwan if setup
+# installed them, deletes profiles (with their secrets), logs and the setup
+# record, and removes the plugin from the bar. Lists the steps and asks
+# first.
+#   --dry-run        only show the steps
+#   --yes            don't ask
+#   --keep-profiles  keep ~/.config/ipsec-vpn (profiles and secrets)
+#   --all-packages   also remove strongSwan when it was installed before setup
+set -eu
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+INSTALLED="$HOME/.config/omarchy/plugins/ipsec.panel/ipsecctl"
+# Prefer the installed copy, so the plugin itself is removed too.
+if [ -x "$INSTALLED" ]; then
+  exec python3 "$INSTALLED" uninstall "$@"
+fi
+exec python3 "$ROOT/ipsecctl" uninstall "$@"

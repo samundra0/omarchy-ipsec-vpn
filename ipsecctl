@@ -1,0 +1,1112 @@
+#!/usr/bin/env python3
+"""ipsecctl: the helper behind the IPsec VPN bar widget.
+
+Connects Omarchy to remote-access IPsec VPN gateways through strongSwan:
+IKEv1 with a pre-shared key + XAUTH user login (FortiGate, Cisco ASA/IOS,
+Palo Alto, SonicWall, pfSense/OPNsense, Sophos, MikroTik, ...) or IKEv2
+with a pre-shared key + EAP-MSCHAPv2, optionally with a one-time code
+appended to the password (FortiToken and similar). It keeps named profiles,
+connects and disconnects, and reports live tunnel state. Every command the
+panel uses prints one JSON object on stdout, so the QML side never parses
+free text; setup and uninstall are the human-facing exceptions.
+
+Commands:
+  doctor                 check strongSwan, the service, the root helper,
+                         polkit policy and the profile store
+  setup [--terminal]     install strongSwan if missing, the root helper,
+                         polkit policy and sudoers entry; enable the service.
+                         Records what it changed for `uninstall` (asks for
+                         sudo); --terminal opens a terminal for it
+  first-run              open setup in a terminal once, if anything is missing
+  profiles               list profiles and the active one
+  save                   upsert a profile (JSON on stdin, --json TEXT, or
+                         --file PATH)
+  delete ID              delete a profile (and its staged swanctl config)
+  select ID              set the active profile
+  connect [ID] [--user U] [--pass P] [--token T]
+                         connect (ID also selects it, or the active profile);
+                         the flags override the profile's credentials for
+                         this attempt only (they are not saved)
+  disconnect             tear the tunnel down (password dialog once)
+  status                 what the tunnel is doing right now (read-only)
+  service                enable and start the strongSwan service (password)
+  uninstall [--dry-run] [--yes] [--keep-profiles] [--all-packages] [--terminal]
+                         undo everything setup did and remove the plugin
+"""
+
+import getpass
+import ipaddress
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+
+APP = "ipsec-vpn"
+PLUGIN_ID = "ipsec.panel"
+HOME = os.path.expanduser("~")
+CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), APP)
+PROFILES_PATH = os.path.join(CONFIG_DIR, "profiles.json")
+STAGING_DIR = os.path.join(CONFIG_DIR, "swanctl.d")
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local/state")), APP)
+LOG_PATH = os.path.join(STATE_DIR, "last-action.log")
+# What setup changed on this machine, so uninstall undoes exactly that and
+# no more: packages it installed, whether it enabled the service, and the
+# system files it put in place.
+DATA_DIR = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.join(HOME, ".local/share")), APP)
+SETUP_RECORD = os.path.join(DATA_DIR, "setup.json")
+FIRST_RUN_MARK = os.path.join(DATA_DIR, "setup-offered")
+
+PLUGIN_DIR = os.path.dirname(os.path.realpath(__file__))
+HELPER_DIR = "/usr/local/libexec/" + APP
+HELPER_PATH = HELPER_DIR + "/" + APP + "-root"
+POLICY_NAME = "io.github.samundra0.ipsecvpn.policy"
+POLICY_PATH = "/usr/share/polkit-1/actions/" + POLICY_NAME
+SUDOERS_PATH = "/etc/sudoers.d/" + APP
+SWANCTL_CONF_GLOB = "/etc/swanctl/conf.d/" + APP + "-*.conf"
+SERVICE = "strongswan"
+PKG = "strongswan"
+
+# Defaults for a typical remote-access gateway: IKEv1 main mode with a PSK
+# and XAUTH, DH group 14 (modp2048), AES-SHA256, PFS, NAT-T, mode-config
+# (the gateway hands out the client address) and a full tunnel. Every field
+# is editable in the panel's Advanced section; see README "Gateway notes"
+# for per-vendor values (FortiClient profiles often use DH 5 = modp1536).
+DEFAULTS = {
+    "gateway": "",
+    "localId": "",
+    "psk": "",
+    "user": "",
+    "pass": "",
+    "token": "",
+    "mfa": False,
+    "ike": 1,
+    "aggressive": False,
+    "dh": "modp2048",
+    "phase1": ["aes256-sha256", "aes128-sha256"],
+    "esp": ["aes256-sha256", "aes128-sha256"],
+    "pfs": True,
+    "natT": True,
+    "modeCfg": True,
+    "fullTunnel": True,
+    "remoteNets": [],
+    "dnsServer": "",
+    "rekeyIke": 86400,
+    "rekeyEsp": 28800,
+    "dpdDelay": 30
+}
+
+IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
+GATEWAY_RE = re.compile(r"^([0-9]{1,3}\.){3}[0-9]{1,3}$|^[A-Za-z0-9.-]+$")
+# One strongSwan algorithm proposal without the DH group: "aes256-sha256".
+PROPOSAL_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+DH_RE = re.compile(r"^(?:modp\d+|ecp\d+|curve\d+|x\d{4,5}|mlkem\d+)$")
+
+
+def emit(obj, code=0):
+    print(json.dumps(obj, indent=2))
+    sys.exit(code)
+
+
+def fail(message, **extra):
+    emit(dict(ok=False, error=message, **extra), 1)
+
+
+# ---------------------------------------------------------------- store ----
+
+def load_store():
+    """The profile store: {"active": id, "profiles": {id: profile}}."""
+    if not os.path.exists(PROFILES_PATH):
+        return {"active": "", "profiles": {}}
+    with open(PROFILES_PATH) as f:
+        raw = json.load(f)
+    if not isinstance(raw, dict):
+        fail("profiles.json is not an object")
+    profiles = raw.get("profiles")
+    if not isinstance(profiles, dict):
+        profiles = {}
+    return {"active": str(raw.get("active", "")), "profiles": profiles}
+
+
+def save_store(store):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    tmp = PROFILES_PATH + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(store, f, indent=2)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, PROFILES_PATH)
+
+
+def normalize_profile(profile, new_id=""):
+    """Fill in defaults, validate the fields that matter, return the profile."""
+    if not isinstance(profile, dict):
+        fail("profile must be a JSON object")
+    merged = dict(DEFAULTS)
+    for key in profile:
+        merged[key] = profile[key]
+
+    ident = str(profile.get("id", "")).strip()
+    if new_id:
+        ident = new_id
+    if ident and not IDENT_RE.match(ident):
+        fail(f"profile id must match {IDENT_RE.pattern}, got {ident!r}")
+    if not ident:
+        # Derive one from the name ("Head Office" -> "head-office"),
+        # or from the gateway when there is no name either. The root
+        # helper's child regex allows 32 chars max, so truncate early.
+        base = str(profile.get("name", "")).strip() or merged["gateway"]
+        ident = re.sub(r"[^A-Za-z0-9_-]", "-", base).strip("-").lower()
+        if not ident:
+            fail("profile needs an id or a name/gateway to derive one")
+        ident = ident[:32].rstrip("-")
+        if not ident:
+            fail("profile needs an id or a name/gateway to derive one")
+    merged["id"] = ident
+    if not str(merged.get("name", "")).strip():
+        merged["name"] = ident
+
+    gateway = str(merged["gateway"]).strip()
+    if not gateway:
+        fail("profile has no gateway")
+    if not GATEWAY_RE.match(gateway):
+        fail(f"gateway looks like neither an IP nor a hostname: {gateway!r}")
+    merged["gateway"] = gateway
+
+    ike = merged.get("ike")
+    if ike not in (1, 2):
+        fail("ike must be 1 or 2")
+    merged["ike"] = int(ike)
+
+    dh = str(merged.get("dh") or "").strip()
+    if not DH_RE.match(dh):
+        fail(f"dh must be a strongSwan DH group name (e.g. modp2048), "
+             f"got {dh!r}")
+    merged["dh"] = dh
+
+    if merged.get("localId") is None:
+        merged["localId"] = ""
+    for key in ("localId", "user", "dnsServer"):
+        merged[key] = str(merged.get(key, "")).strip()
+    # Secrets are not stripped: a leading or trailing space in a
+    # pre-shared key or XAUTH password may be intentional, and the
+    # quoted swanctl.conf value preserves it.
+    merged["psk"] = str(merged.get("psk", ""))
+    merged["pass"] = str(merged.get("pass", ""))
+    # The one-time code is a digit string; trim the edges.
+    merged["token"] = str(merged.get("token", "")).strip()
+    for key in ("rekeyIke", "rekeyEsp", "dpdDelay"):
+        try:
+            value = int(merged.get(key) or 0)
+        except (TypeError, ValueError):
+            fail(f"{key} must be a positive number of seconds")
+        if value <= 0:
+            fail(f"{key} must be a positive number of seconds")
+        merged[key] = value
+
+    for key in ("phase1", "esp"):
+        proposals = merged.get(key) or []
+        if not isinstance(proposals, list) or not proposals:
+            fail(f"{key} must be a non-empty list")
+        cleaned_props = []
+        for p in proposals:
+            p = str(p).strip().lower()
+            if not PROPOSAL_RE.match(p):
+                fail(f"{key} entry is not a strongSwan proposal "
+                     f"(e.g. aes256-sha256): {p!r}")
+            cleaned_props.append(p)
+        merged[key] = cleaned_props
+    for key in ("pfs", "natT", "modeCfg", "fullTunnel", "mfa", "aggressive"):
+        merged[key] = bool(merged.get(key, DEFAULTS[key]))
+
+    nets = merged.get("remoteNets") or []
+    if not isinstance(nets, list):
+        fail("remoteNets must be a list of CIDR strings")
+    cleaned = []
+    for net in nets:
+        net = str(net).strip()
+        if not net:
+            continue
+        try:
+            ipaddress.ip_network(net, strict=False)
+        except ValueError:
+            fail(f"remoteNets entry is not a CIDR: {net!r}")
+        cleaned.append(str(ipaddress.ip_network(net, strict=False)))
+    merged["remoteNets"] = cleaned
+
+    return merged
+
+
+def cmd_profiles(args=None):
+    store = load_store()
+    active = store.get("active", "")
+    if active and active not in store["profiles"]:
+        active = next(iter(store["profiles"]), "")
+        store["active"] = active
+    emit({
+        "ok": True,
+        "profiles": [store["profiles"][i] for i in sorted(store["profiles"])],
+        "active": active,
+        "path": PROFILES_PATH
+    })
+
+
+def cmd_save(args):
+    if args and args[0] == "--file":
+        with open(args[1]) as f:
+            text = f.read()
+    elif args and args[0] == "--json":
+        text = args[1]
+    elif args and args[0] == "--stdin":
+        text = sys.stdin.read()
+    else:
+        text = sys.stdin.read()
+    try:
+        profile = json.loads(text)
+    except json.JSONDecodeError as e:
+        fail(f"profile JSON: {e}")
+    if not isinstance(profile, dict):
+        fail("profile JSON must be an object")
+    store = load_store()
+    # An empty id means "new profile": let normalize_profile derive one from
+    # the gateway/name. Falling back to the first existing profile would
+    # silently overwrite it.
+    ident = str(profile.get("id", "")).strip()
+    normalized = normalize_profile(profile, new_id=ident)
+    if not ident and normalized["id"] in store["profiles"]:
+        # The derived id collides with an existing profile: take the first
+        # free suffixed id instead of silently overwriting it.
+        n = 2
+        while f"{normalized['id']}-{n}" in store["profiles"]:
+            n += 1
+        normalized["id"] = f"{normalized['id']}-{n}"
+    store["profiles"][normalized["id"]] = normalized
+    if not store.get("active"):
+        store["active"] = normalized["id"]
+    save_store(store)
+    if store["active"] == normalized["id"]:
+        render_staging(normalized)
+    emit({"ok": True, "id": normalized["id"], "active": store["active"],
+          "profile": normalized})
+
+
+def cmd_delete(args):
+    ident = args[0] if args else ""
+    store = load_store()
+    if ident not in store["profiles"]:
+        fail(f"no such profile: {ident}")
+    del store["profiles"][ident]
+    if store.get("active") == ident:
+        store["active"] = next(iter(store["profiles"]), "")
+    save_store(store)
+    staged = os.path.join(STAGING_DIR, ident + ".conf")
+    if os.path.exists(staged):
+        os.remove(staged)
+    emit({"ok": True, "deleted": ident, "active": store["active"]})
+
+
+def cmd_select(args):
+    ident = args[0] if args else ""
+    store = load_store()
+    if ident not in store["profiles"]:
+        fail(f"no such profile: {ident}")
+    store["active"] = ident
+    save_store(store)
+    render_staging(store["profiles"][ident])
+    emit({"ok": True, "active": ident})
+
+
+# ------------------------------------------------------- swanctl confs ----
+
+def _q(value):
+    """swanctl scalar: bare when it is a safe word, double-quoted and
+    escaped otherwise, so a # cannot start a comment or a quote cannot
+    break the secret."""
+    s = str(value)
+    if re.fullmatch(r"[A-Za-z0-9._/%+=:-]+", s):
+        return s
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def proposal_line(base, dh):
+    """One charon proposal token: enc-prf(-dh)."""
+    if dh:
+        return f"{base}-{dh}"
+    return f"{base}-none"
+
+
+def render_profile(profile):
+    """Render the swanctl config (connections + secrets) for one profile.
+
+    Syntax follows swanctl.conf(5) and strongSwan's own test-suite configs:
+    proposals are comma-separated, auth rounds are flat sibling blocks,
+    IKEv1's phase-1 lifetime is reauth_time, and start_action is a child
+    option (at connection level swanctl discards the whole connection).
+
+    IKEv1: local-psk + local-xauth rounds, xauth_id names the XAUTH user.
+    IKEv2: one EAP-MSCHAPv2 round when a user is set (the gateway still
+    proves itself with the PSK), PSK only otherwise."""
+    ident = profile["id"]
+    ike = profile["ike"]
+    # The IKE SA always negotiates the profile's DH group.
+    p1 = ", ".join(proposal_line(b, profile["dh"]) for b in profile["phase1"])
+    # PFS on: each ESP proposal carries the DH group; off: the no-DH form.
+    # IKEv1 Quick Mode keys exchange with the first proposal's group, so a
+    # mixed DH+none list only adds proposals a gateway never picks.
+    if profile.get("pfs", True):
+        esp = ", ".join(f"{b}-{profile['dh']}" for b in profile["esp"])
+    else:
+        esp = ", ".join(f"{b}-none" for b in profile["esp"])
+
+    lines = ["connections {", f"  {ident} {{", f"    version = {ike}",
+             f"    remote_addrs = {_q(profile['gateway'])}"]
+    if ike == 1 and profile.get("aggressive"):
+        # Some dial-up gateways only accept aggressive mode (the IKE ID is
+        # sent in the clear in the first message, which is why main mode
+        # is the default).
+        lines.append("    aggressive = yes")
+    if profile["modeCfg"]:
+        # vips = 0.0.0.0 requests an address from the gateway (IKEv1
+        # ModeConfig pull / IKEv2 configuration payload).
+        lines.append("    vips = 0.0.0.0")
+    if profile["natT"]:
+        lines.append("    encap = yes")
+    lines.append("    mobike = no")
+    # IKEv1 refreshes by reauthentication, so the phase-1 lifetime is
+    # reauth_time; IKEv2 rekeys key material in place. With a one-time
+    # code baked into the secret a scheduled reauth would fail on the
+    # stale code, so MFA profiles disable it and the gateway's lifetime
+    # sets the boundary (reconnect, the way vendor clients re-prompt).
+    if ike == 1:
+        reauth = 0 if profile.get("mfa") else profile["rekeyIke"]
+        lines.append(f"    reauth_time = {reauth}")
+    else:
+        lines.append(f"    rekey_time = {profile['rekeyIke']}")
+    lines.append(f"    dpd_delay = {profile['dpdDelay']}")
+    lines.append(f"    proposals = {p1}")
+
+    user = profile["user"]
+    if ike == 2 and user:
+        lines += ["    local {", "      auth = eap-mschapv2",
+                  f"      id = {_q(user)}", f"      eap_id = {_q(user)}", "    }"]
+    else:
+        lines += ["    local-psk {", "      auth = psk"]
+        if profile["localId"]:
+            lines.append(f"      id = {_q(profile['localId'])}")
+        lines.append("    }")
+        if ike == 1 and user:
+            # The XAUTH user differs from the IKE identity (localId, or our
+            # own address when unset), so charon must be told which
+            # identity the XAUTH exchange uses; without xauth_id it looks
+            # the secret up under the IKE identity and the login fails
+            # (strongSwan ikev1/tasks/xauth.c, xauth-id-psk-config test).
+            lines += ["    local-xauth {", "      auth = xauth",
+                      f"      xauth_id = {_q(user)}", "    }"]
+    lines += ["    remote {", "      auth = psk", "      id = %any", "    }",
+              "    children {", f"      {ident} {{",
+              "        start_action = none"]
+    # With mode config the client address is assigned by the gateway, so
+    # the local selector is `dynamic` (filled in once the IP arrives).
+    local_ts = "dynamic" if profile["modeCfg"] else "0.0.0.0/0"
+    remote_ts = ("0.0.0.0/0" if profile["fullTunnel"] or not profile["remoteNets"]
+                 else ", ".join(profile["remoteNets"]))
+    lines += [f"        local_ts = {local_ts}", f"        remote_ts = {remote_ts}",
+              f"        rekey_time = {profile['rekeyEsp']}",
+              f"        esp_proposals = {esp}",
+              "      }", "    }", "  }", "}", "", "secrets {", f"  ike-{ident} {{"]
+    if profile["localId"]:
+        lines.append(f"    id = {_q(profile['localId'])}")
+    # Without a localId a secret block with no id applies to every
+    # identity of the connection (upstream xauth-psk test).
+    lines += [f"    secret = {_q(profile['psk'])}", "  }"]
+    if user:
+        secret = profile["pass"]
+        if profile["token"]:
+            # One-time code for two-factor gateways: appended directly, no
+            # separator. FortiGate (tip 180854) and most RADIUS/OTP setups
+            # take the trailing digits as the code and the rest as the
+            # password. No .strip(): the password's own edges count.
+            secret = profile["pass"] + profile["token"]
+        kind = "eap" if ike == 2 else "xauth"
+        lines += [f"  {kind}-{ident} {{", f"    id = {_q(user)}",
+                  f"    secret = {_q(secret)}", "  }"]
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+def render_staging(profile):
+    """Write the profile's swanctl config into the user-staged directory."""
+    os.makedirs(STAGING_DIR, exist_ok=True)
+    path = os.path.join(STAGING_DIR, profile["id"] + ".conf")
+    text = render_profile(profile)
+    with open(path, "w") as f:
+        f.write(text)
+    os.chmod(path, 0o600)
+    # Drop staging configs of deleted profiles.
+    store = load_store()
+    for name in os.listdir(STAGING_DIR):
+        if not name.endswith(".conf"):
+            continue
+        if name[:-5] not in store["profiles"]:
+            os.remove(os.path.join(STAGING_DIR, name))
+    return path
+
+
+# ------------------------------------------------------------ privilege ----
+
+def pkexec(sub, *args):
+    """Run the root helper through polkit; Omarchy's shell shows the
+    password dialog. Returns (code, text)."""
+    if not os.path.exists(HELPER_PATH):
+        return 127, f"root helper missing ({HELPER_PATH}); run setup"
+    cmd = ["pkexec", HELPER_PATH, HOME, sub] + list(args)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        return 124, "password dialog timed out"
+    except FileNotFoundError:
+        return 127, "pkexec is missing (install polkit)"
+    text = (r.stdout + r.stderr).strip()
+    if r.returncode in (126, 127) and not text:
+        text = "password dialog dismissed"
+    log_action(sub, r.returncode, text)
+    return r.returncode, text
+
+
+def log_action(sub, code, text):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    line = f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {sub} exit={code}"
+    if text:
+        line += " :: " + text.replace("\n", " | ")[:2000]
+    with open(LOG_PATH, "a") as f:
+        f.write(line + "\n")
+
+
+def cmd_connect(args):
+    store = load_store()
+    # Ephemeral credential overrides from the panel's connect-time prompt:
+    # they shape this attempt's staged config only and are not saved to
+    # the store.
+    positionals = []
+    overrides = {}
+    i = 0
+    while i < len(args):
+        if args[i] in ("--user", "--pass", "--token") and i + 1 < len(args):
+            overrides[args[i]] = args[i + 1]
+            i += 2
+            continue
+        positionals.append(args[i])
+        i += 1
+    ident = (positionals[0] if positionals else "") or store.get("active", "")
+    if ident and ident not in store["profiles"]:
+        fail(f"no such profile: {ident}")
+    if not ident:
+        fail("no active profile; pick one with `select`")
+    profile = dict(store["profiles"][ident])
+    if overrides.get("--user"):
+        profile["user"] = overrides["--user"].strip()
+    if overrides.get("--pass"):
+        profile["pass"] = overrides["--pass"]
+    if overrides.get("--token"):
+        profile["token"] = overrides["--token"].strip()
+    if store.get("active") != ident:
+        store["active"] = ident
+        save_store(store)
+    # Catch what swanctl would only report after the password dialog
+    # ("loading shared secret failed: shared key data missing").
+    if not profile.get("psk"):
+        fail("profile has no pre-shared key; add it under Configure",
+             id=ident, missing="psk")
+    if profile.get("user") and not profile.get("pass"):
+        fail("profile has a username but no password", id=ident,
+             missing="pass")
+    render_staging(profile)
+    code, text = pkexec("connect", ident)
+    # Non-zero: report failure and exit 1, so the panel's action handler
+    # can tell "connected" from "failed" by exit code, not by re-reading.
+    if code != 0:
+        print(json.dumps({"ok": False, "id": ident, "code": code,
+                          "detail": summarize_error(text), "log": text,
+                          "active": ident}))
+        sys.exit(1)
+    emit({"ok": True, "id": ident, "code": 0, "detail": text, "active": ident})
+
+
+def summarize_error(text):
+    """The lines of swanctl/charon output that say what went wrong, so the
+    panel's 4-line error label shows the cause instead of the load chatter
+    ("no authorities found, 0 unloaded" ...). Falls back to the tail."""
+    lines = [l.strip() for l in str(text or "").splitlines() if l.strip()]
+    bad = [l for l in lines if re.search(
+        r"fail|unknown|missing|error|timed out|dismissed|not authorized|"
+        r"no .* found for|retransmit|giving up", l, re.I)
+        and not re.search(r"\b0 (?:failed|unloaded)\b|no (?:authorities|pools) found", l)]
+    return " | ".join(bad[-3:] or lines[-3:])
+
+
+def cmd_disconnect(args):
+    code, text = pkexec("disconnect")
+    if code != 0:
+        print(json.dumps({"ok": False, "code": code, "detail": text}))
+        sys.exit(1)
+    emit({"ok": True, "code": 0, "detail": text})
+
+
+def status_via_sudo():
+    """Read-only status without a password prompt when setup installed the
+    NOPASSWD sudoers entry; None when it is not available."""
+    if not os.path.exists(HELPER_PATH):
+        return None
+    try:
+        r = subprocess.run(["sudo", "-n", HELPER_PATH, HOME, "status"],
+                           capture_output=True, text=True, timeout=30)
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return None
+    if r.returncode not in (0, 3) or r.stderr.strip().startswith("sudo:"):
+        return None
+    return (r.returncode, (r.stdout + r.stderr).strip())
+
+
+def cmd_status(args):
+    """Polling (`status`) must never prompt: it uses the NOPASSWD sudoers
+    entry only. `status --prompt` takes the polkit password path and is for
+    explicit refreshes."""
+    if args and "--prompt" in args:
+        code, text = pkexec("status")
+    else:
+        result = status_via_sudo()
+        if result is None:
+            emit({"ok": True, "state": "stale", "connected": False,
+                  "detail": "passwordless status unavailable; run setup or "
+                            "refresh with `status --prompt`"})
+            return
+        code, text = result
+    store = load_store()
+    active = store.get("active", "")
+    state = parse_sas(text, active)
+    if code == 127:
+        emit({"ok": True, "state": "missing-helper", "detail": text})
+    elif code == 3:
+        emit({"ok": True, "state": "service-down", "connected": False,
+              "detail": "strongSwan service not running"})
+    elif code != 0:
+        # 126 dismissed, 64 validation, swanctl error: do not pretend
+        # "disconnected".
+        emit({"ok": True, "state": "error", "connected": False, "code": code,
+              "detail": text})
+    else:
+        state["activeProfile"] = active
+        state["ok"] = True
+        emit(state)
+
+
+def parse_sas(text, match_id=""):
+    """Parse `swanctl --list-sas` output, in either form:
+
+    raw (`--raw`): key=value pairs, the shape strongSwan's own test
+    suite asserts (xauth-psk evaltest.dat):
+      <conn> ... version=1 state=ESTABLISHED local-host=... remote-host=...
+      child-sas <child> ... reqid=1 state=INSTALLED mode=TUNNEL
+      ... local-ts=[10.212.134.200/32] remote-ts=[0.0.0.0/0] bytes-in=...
+
+    human (default form, per src/swanctl/commands/list_sas.c):
+      <conn>: #<uid>, ESTABLISHED, IKEv1, ...
+        local  '<id>' @ <host>[<port>]
+        <child>: #<uid>, reqid 1, INSTALLED, TUNNEL[-in-UDP], <proto>:...
+          in  <spi>, N bytes, N packets
+          local  <selector>
+
+    Both forms indent child SA lines beneath the connection line, and a
+    rekey can list two IKE SAs for one connection, so the parser
+    extracts every block whose connection name matches `match_id`,
+    scores them, and keeps the best (ESTABLISHED + INSTALLED child
+    beats an in-flight rekey SA). Byte counters sum across the child
+    SAs of the kept block. An ESTABLISHED IKE SA without an
+    INSTALLED child is not "connected". With an empty `match_id`,
+    every connection block in the dump is a candidate (any tunnel on
+    the box may light the bar)."""
+    state = {
+        "ok": False,
+        "connected": False,
+        "ikeState": "",
+        "childState": "",
+        "clientIp": "",
+        "remoteIp": "",
+        "bytesSent": None,
+        "bytesRecv": None,
+        "state": "idle"
+    }
+    text = str(text or "")
+    if not text.strip():
+        return state
+    WILDCARD = ("0.0.0.0/0", "::/0")
+    lines = text.splitlines()
+
+    # Connection headers, in either form. Raw: first token is the
+    # connection name and the line carries `version=`. Human: the line
+    # reads `<name>: #<uniqueid>, <STATE>, IKEv<version>, ...`.
+    HUMAN_HEADER = re.compile(r"^\S+: #\d+, \w+, IKEv")
+
+    def is_header(line):
+        t = line.strip()
+        return bool(t) and ("version=" in t or HUMAN_HEADER.match(t))
+
+    def header_id(line):
+        t = line.strip()
+        return t.split()[0] if "version=" in t else t.split(":", 1)[0]
+
+    headers = [i for i, l in enumerate(lines) if is_header(l)]
+    if match_id:
+        matching = [i for i in headers if header_id(lines[i]) == match_id]
+        if not matching:
+            if headers:
+                # Our connection is absent from this dump (other tunnels
+                # on the box do not count): idle.
+                return state
+            matching = [None]  # no recognizable headers: scan the text
+    else:
+        matching = headers or [None]  # any tunnel on the box may count
+
+    def extract(block_lines):
+        block = "\n".join(block_lines)
+        e = {"ikeState": "", "childState": "", "clientIp": "",
+             "remoteIp": "", "bytesSent": None, "bytesRecv": None}
+        m = re.search(r"version=\d+ state=(\w+)", block)
+        if m:
+            e["ikeState"] = m.group(1)
+        else:
+            m = re.search(r"^\S+: #\d+, (\w+), IKEv", block, re.M)
+            if m:
+                e["ikeState"] = m.group(1)
+        child_states = re.findall(r"reqid=\d+ state=(\w+)", block)
+        if not child_states:
+            # Human form: ", reqid N, <STATE>, TUNNEL[-in-UDP], <proto>:"
+            child_states = re.findall(
+                r"reqid \d+, (\w+), TUNNEL(?:-in-UDP)?,", block)
+        if child_states:
+            e["childState"] = ("INSTALLED" if "INSTALLED" in child_states
+                               else child_states[0])
+        # Raw: local-ts selectors; a list can hold several (IPv4 + IPv6).
+        for m in re.finditer(r"local-ts=\[([^\]]*)\]", block):
+            for sel in m.group(1).split():
+                if sel not in WILDCARD:
+                    e["clientIp"] = sel.split("/")[0]
+                    break
+            if e["clientIp"]:
+                break
+        if not e["clientIp"]:
+            # Human form: "    local  10.212.134.200/32" (child selector).
+            for m in re.finditer(
+                    r"(?m)^\s+local\s+(\S+/\d+)\s*$", block):
+                sel = m.group(1)
+                if sel not in WILDCARD:
+                    e["clientIp"] = sel.split("/")[0]
+                    break
+        m = re.search(r"remote-host=([A-Za-z0-9._-]+)", block)
+        if m:
+            e["remoteIp"] = m.group(1)
+        else:
+            # Human form: "  remote '<id>' @ <host>[<port>]"
+            m = re.search(
+                r"(?m)^\s+remote\s+'[^']*'\s*@\s*([A-Za-z0-9._:-]+)", block)
+            if m:
+                e["remoteIp"] = m.group(1)
+        # Counters: raw carries bytes-in/bytes-out per child SA (summed);
+        # the human form prints "in <spi>, N bytes" per child (summed).
+        recv = [int(x) for x in re.findall(r"bytes-in=(\d+)", block)]
+        sent = [int(x) for x in re.findall(r"bytes-out=(\d+)", block)]
+        if not recv:
+            recv = [int(x) for x in re.findall(
+                r"(?m)^\s+in\s+\S+(?:\s+\([^)]*\))?,\s*(\d+)\s+bytes", block)]
+        if not sent:
+            sent = [int(x) for x in re.findall(
+                r"(?m)^\s+out\s+\S+(?:\s+\([^)]*\))?,\s*(\d+)\s+bytes", block)]
+        e["bytesRecv"] = sum(recv) if recv else None
+        e["bytesSent"] = sum(sent) if sent else None
+        return e
+
+    candidates = []
+    for i in matching:
+        start = i if i is not None else 0
+        ends = [h for h in headers if h > start]
+        end = ends[0] if ends else len(lines)
+        candidates.append(extract(lines[start:end]))
+
+    def score(c):
+        if c["ikeState"] == "ESTABLISHED" and c["childState"] == "INSTALLED":
+            return 2
+        if c["ikeState"] == "ESTABLISHED":
+            return 1
+        return 0
+
+    best = candidates[0]
+    for c in candidates[1:]:
+        if score(c) >= score(best):
+            best = c
+    for k in ("ikeState", "childState", "clientIp", "remoteIp"):
+        state[k] = best[k]
+    state["bytesSent"] = best["bytesSent"]
+    state["bytesRecv"] = best["bytesRecv"]
+    state["connected"] = (state["ikeState"] == "ESTABLISHED"
+                          and state["childState"] == "INSTALLED")
+    state["state"] = "active" if state["connected"] else "idle"
+    return state
+
+
+# ------------------------------------------------------------ doctor -------
+
+def which_pkg_installed(pkg):
+    return subprocess.run(["pacman", "-Q", pkg], capture_output=True).returncode == 0
+
+
+def service_state(what):
+    """systemctl is-active / is-enabled for the strongSwan service."""
+    r = subprocess.run(["systemctl", what, SERVICE], capture_output=True, text=True)
+    return r.returncode == 0
+
+
+def doctor():
+    checks = []
+
+    def add(ok, label, detail="", optional=False, fix=""):
+        checks.append({"ok": ok, "label": label, "detail": detail,
+                       "optional": optional, "fix": fix})
+
+    pkg_ok = which_pkg_installed(PKG)
+    add(pkg_ok, f"{PKG} package",
+        "" if pkg_ok else "strongSwan is not installed", fix="ipsecctl setup")
+    add(service_state("is-active"), "strongSwan service",
+        "" if pkg_ok else "service state is unknown until the package is installed",
+        optional=not pkg_ok, fix="ipsecctl setup")
+    helper_ok = os.path.exists(HELPER_PATH)
+    add(helper_ok, "root helper",
+        HELPER_PATH if helper_ok else f"missing: {HELPER_PATH}", fix="ipsecctl setup")
+    policy_ok = os.path.exists(POLICY_PATH)
+    add(policy_ok, "polkit policy",
+        POLICY_PATH if policy_ok else f"missing: {POLICY_PATH}", fix="ipsecctl setup")
+
+    store_ok, profiles = False, {}
+    try:
+        store = load_store()
+        profiles = store["profiles"]
+        store_ok = True
+    except (json.JSONDecodeError, OSError):
+        store = {}
+    active = store.get("active", "")
+    if active not in profiles:
+        active = next(iter(profiles), "")
+    add(store_ok, "profile store",
+        f"{len(profiles)} profile(s)" + (f", active: {active}" if active else "")
+        if store_ok else f"{PROFILES_PATH} is invalid",
+        optional=True, fix="ipsecctl save (from the panel)")
+
+    # /etc/sudoers.d is root-only (0750), so os.path.exists() is always
+    # False for the user; prove the entry by using it (read-only, -n).
+    sudoers_ok = status_via_sudo() is not None
+    add(sudoers_ok, "passwordless status reads",
+        "" if sudoers_ok else "the bar cannot poll the tunnel without a password",
+        optional=True, fix="ipsecctl setup")
+
+    ok = all(c["ok"] for c in checks if not c["optional"])
+    fixes = [f"{c['fix']} ({c['label']})" for c in checks
+             if not c["ok"] and not c["optional"] and c["fix"]]
+    return {"ok": ok, "checks": checks, "fixes": fixes}
+
+
+def cmd_doctor(args):
+    emit(doctor())
+
+
+# ---------------------------------------------------------- setup record ----
+
+def read_record():
+    try:
+        with open(SETUP_RECORD) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def update_record(packages=(), **flags):
+    rec = read_record()
+    rec["packages"] = sorted(set(rec.get("packages", [])) | set(packages))
+    for k, v in flags.items():
+        if v:
+            rec[k] = True
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp = SETUP_RECORD + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(rec, f, indent=2)
+    os.replace(tmp, SETUP_RECORD)
+
+
+# ----------------------------------------------------------------- setup ----
+
+def setup_steps(pkg_installed, service_enabled, user=None, home=None):
+    """The changes setup makes, as (key, description, shell command).
+
+    `key` names what the step records for uninstall. Pure (the machine
+    state comes in as arguments), so it is unit-tested."""
+    user = user or getpass.getuser()
+    home = home or HOME
+    q = shlex.quote
+    sudoers_line = f"{user} ALL=(root) NOPASSWD: {HELPER_PATH} {home} status"
+    tmp = SUDOERS_PATH + ".new"  # sudo ignores files with a dot in their name
+    steps = []
+    if not pkg_installed:
+        steps.append(("package", f"Install {PKG}", f"sudo pacman -S --needed {PKG}"))
+    if not service_enabled:
+        steps.append(("service", "Enable and start the strongSwan service",
+                      f"sudo systemctl enable --now {SERVICE}"))
+    steps += [
+        ("files", "Install the root helper",
+         f"sudo install -D -o root -g root -m 0755 "
+         f"{q(os.path.join(PLUGIN_DIR, 'system', APP + '-root'))} {q(HELPER_PATH)}"),
+        ("files", "Install the polkit policy (one readable password prompt)",
+         f"sudo install -D -o root -g root -m 0644 "
+         f"{q(os.path.join(PLUGIN_DIR, 'system', POLICY_NAME))} {q(POLICY_PATH)}"),
+        # Validated before it goes live: a broken sudoers file breaks sudo.
+        ("files", "Allow passwordless status reads (one read-only command)",
+         f"printf '%s\\n' {q(sudoers_line)} | sudo tee {q(tmp)} >/dev/null"
+         f" && sudo visudo -cqf {q(tmp)}"
+         f" && sudo install -o root -g root -m 0440 {q(tmp)} {q(SUDOERS_PATH)}"
+         f"; sudo rm -f {q(tmp)}; sudo test -f {q(SUDOERS_PATH)}"),
+    ]
+    return steps
+
+
+def cmd_setup(args):
+    """Human-readable: the one command people run in a terminal. Every
+    change is written to SETUP_RECORD as soon as it happens, so uninstall
+    after a half-finished setup still undoes the part that ran."""
+    if args and args[0] == "--terminal":
+        open_terminal(["setup"])
+        emit({"ok": True, "launched": True})
+    steps = setup_steps(which_pkg_installed(PKG), service_state("is-enabled"))
+    print(f"IPsec VPN setup: {len(steps)} step(s).\n")
+    for _, label, command in steps:
+        print(f"  - {label}\n      $ {command}")
+    print()
+    if subprocess.call(["sudo", "-v", "-p", "[sudo] password for %u (IPsec VPN setup): "]) != 0:
+        print("sudo failed; nothing changed.")
+        sys.exit(1)
+    for key, label, command in steps:
+        print(f"+ {label}")
+        if subprocess.call(command, shell=True) != 0:
+            print(f"  failed: {command}")
+            sys.exit(1)
+        if key == "package":
+            update_record(packages=[PKG])
+        elif key == "service":
+            update_record(serviceEnabled=True)
+        else:
+            update_record(files=True)
+    d = doctor()
+    print()
+    for c in d["checks"]:
+        mark = "ok " if c["ok"] else ("-- " if c.get("optional") else "!! ")
+        print(f"{mark} {c['label']}" + (f": {c['detail']}" if c["detail"] else ""))
+    print("\nReady. Add a profile in the panel." if d["ok"]
+          else "\nSome checks still fail; see above.")
+    sys.exit(0 if d["ok"] else 1)
+
+
+def open_terminal(command):
+    """Run an ipsecctl command in a terminal, where sudo can ask."""
+    script = " ".join(shlex.quote(a) for a in [sys.executable, os.path.realpath(__file__)] + command)
+    launcher = shutil.which("omarchy-launch-floating-terminal-with-presentation")
+    if launcher:
+        cmd = [launcher, script]
+    else:
+        cmd = ["xdg-terminal-exec", "bash", "-c", script + "; read -rp 'Press Enter to close'"]
+    subprocess.Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def cmd_first_run(args):
+    """Omarchy has no post-install hook: the panel calls this on its first
+    load. It opens setup once; the marker lives with the setup record, so
+    an uninstall (which deletes both) makes a reinstall offer it again."""
+    if os.path.exists(FIRST_RUN_MARK):
+        emit({"ok": True, "launched": False, "message": "already offered"})
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with open(FIRST_RUN_MARK, "w") as f:
+        f.write(time.strftime("%Y-%m-%dT%H:%M:%S\n"))
+    if doctor()["ok"]:
+        emit({"ok": True, "launched": False, "message": "nothing to set up"})
+    open_terminal(["setup"])
+    emit({"ok": True, "launched": True})
+
+
+def cmd_service(args):
+    code, text = pkexec("service")
+    emit({"ok": code == 0, "code": code, "detail": text})
+
+
+# ------------------------------------------------------------- uninstall ----
+
+def required_by_others(pkg, removing):
+    """None if pkg isn't installed, else (packages outside the removal set
+    that require it, packages that use it optionally)."""
+    r = subprocess.run(["pacman", "-Qi", pkg], capture_output=True, text=True)
+    if r.returncode != 0:
+        return None
+    found = {}
+    for key in ("Required By", "Optional For"):
+        m = re.search(rf"^{key}\s*:\s*(.*(?:\n\s{{2,}}.*)*)", r.stdout, re.M)
+        found[key] = [n for n in (m.group(1).split() if m else [])
+                      if n != "None" and n not in removing]
+    return found["Required By"], found["Optional For"]
+
+
+def uninstall_plan(record, opts, present, required):
+    """What uninstall does, as (description, shell command or None) steps.
+
+    record: SETUP_RECORD. opts: {"keepProfiles", "allPackages"}.
+    present: {"helper", "system", "config", "state", "data", "plugin"}
+    booleans. required(pkg, removing) -> None if not installed, else
+    (required by, optional for). Pure, for testing."""
+    q = shlex.quote
+    steps = []
+    # Tunnels first, while the helper still exists: terminate ours, drop
+    # our swanctl configs and reload, so nothing of ours stays loaded.
+    if present.get("helper"):
+        steps.append(("Disconnect and unload this plugin's tunnels",
+                      f"sudo {q(HELPER_PATH)} {q(HOME)} disconnect;"
+                      f" sudo {q(HELPER_PATH)} {q(HOME)} undeploy"))
+    else:
+        steps.append(("Remove this plugin's strongSwan configs",
+                      f"sudo sh -c 'rm -f {SWANCTL_CONF_GLOB};"
+                      f" systemctl is-active -q {SERVICE} && swanctl --load-all || true'"))
+    if present.get("system") or record.get("files"):
+        steps.append(("Remove the root helper, polkit policy and sudoers entry",
+                      f"sudo rm -f {q(HELPER_PATH)} {q(POLICY_PATH)} {q(SUDOERS_PATH)}"
+                      f" && sudo rmdir --ignore-fail-on-non-empty {q(HELPER_DIR)} 2>/dev/null; true"))
+    candidates = list(record.get("packages", []))
+    if opts.get("allPackages") and PKG not in candidates:
+        candidates.append(PKG)
+    removing = set(candidates)
+    remove, keep = [], []
+    for pkg in candidates:
+        found = required(pkg, removing)
+        if found is None:
+            continue
+        needed, optional = found
+        (keep if needed else remove).append((pkg, needed, optional))
+    if record.get("serviceEnabled") or remove:
+        steps.append(("Stop and disable the strongSwan service"
+                      + (" (setup enabled it)" if record.get("serviceEnabled") else ""),
+                      f"sudo systemctl disable --now {SERVICE} 2>/dev/null; true"))
+    if remove:
+        names = " ".join(p for p, _, _ in remove)
+        steps.append((f"Remove packages: {names}", f"sudo pacman -Rsu {names}"))
+        for pkg, _, optional in remove:
+            if optional:
+                steps.append((f"  note: {pkg} is optional for {', '.join(optional[:4])}", None))
+    for pkg, needed, _ in keep:
+        steps.append((f"Keep {pkg}: needed by {', '.join(needed[:4])}", None))
+    home = lambda p: p.replace(HOME, "~", 1)
+    if present.get("config") and not opts.get("keepProfiles"):
+        steps.append((f"Delete profiles and saved secrets ({home(CONFIG_DIR)})", None))
+    for key, label, path in (("state", "logs", STATE_DIR), ("data", "setup record", DATA_DIR)):
+        if present.get(key):
+            steps.append((f"Delete {label} ({home(path)})", None))
+    if present.get("plugin"):
+        steps.append(("Remove the plugin from the bar", None))
+    return steps
+
+
+def cmd_uninstall(args):
+    """Undo setup and remove the plugin. Human-readable, like setup."""
+    dry = "--dry-run" in args
+    yes = "--yes" in args
+    opts = {"keepProfiles": "--keep-profiles" in args,
+            "allPackages": "--all-packages" in args}
+    if "--terminal" in args:
+        open_terminal(["uninstall"] + [a for a in args
+                                      if a in ("--keep-profiles", "--all-packages")])
+        emit({"ok": True, "launched": True})
+    plugin_dir = PLUGIN_DIR if os.path.basename(PLUGIN_DIR) == PLUGIN_ID else ""
+    present = {
+        "helper": os.path.exists(HELPER_PATH),
+        "system": any(os.path.exists(p) for p in (HELPER_PATH, POLICY_PATH)),
+        "config": os.path.exists(CONFIG_DIR),
+        "state": os.path.exists(STATE_DIR),
+        "data": os.path.exists(DATA_DIR),
+        "plugin": bool(plugin_dir),
+    }
+    record = read_record()
+    steps = uninstall_plan(record, opts, present, required_by_others)
+    print("IPsec VPN uninstall will:")
+    for desc, _ in steps:
+        print("  -", desc)
+    if not record.get("packages") and not opts["allPackages"]:
+        print(f"  ({PKG} was already installed before setup, so it stays."
+              " Add --all-packages to remove it too.)")
+    if dry:
+        return
+    if not yes:
+        try:
+            if input("Continue? [y/N] ").strip().lower() not in ("y", "yes"):
+                print("Nothing changed.")
+                return
+        except EOFError:
+            print("No answer; nothing changed. Use --yes to skip the question.")
+            sys.exit(1)
+    if any(cmd for _, cmd in steps):
+        if subprocess.call(["sudo", "-v", "-p",
+                            "[sudo] password for %u (IPsec VPN uninstall): "]) != 0:
+            print("sudo failed; nothing changed.")
+            sys.exit(1)
+    for desc, cmd in steps:
+        if cmd:
+            print("+", desc)
+            if subprocess.call(cmd, shell=True) != 0:
+                print(f"  failed; continuing ({cmd})")
+    dirs = [STATE_DIR, DATA_DIR] + ([] if opts["keepProfiles"] else [CONFIG_DIR])
+    for path in dirs:
+        shutil.rmtree(path, ignore_errors=True)
+    if plugin_dir:
+        # Last, since it deletes this script; Python has already read it.
+        subprocess.call(["omarchy", "plugin", "remove", PLUGIN_ID, "--yes"])
+        parent = os.path.dirname(plugin_dir)
+        for name in os.listdir(parent):
+            if name.startswith("." + PLUGIN_ID + ".bak."):
+                shutil.rmtree(os.path.join(parent, name), ignore_errors=True)
+    print("IPsec VPN is uninstalled.")
+
+
+# ---------------------------------------------------------------- main ----
+
+COMMANDS = {
+    "doctor": cmd_doctor,
+    "setup": cmd_setup,
+    "first-run": cmd_first_run,
+    "profiles": cmd_profiles,
+    "save": cmd_save,
+    "delete": cmd_delete,
+    "select": cmd_select,
+    "connect": cmd_connect,
+    "disconnect": cmd_disconnect,
+    "status": cmd_status,
+    "service": cmd_service,
+    "uninstall": cmd_uninstall,
+}
+
+
+def main():
+    argv = sys.argv[1:]
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        sys.exit(0 if argv else 1)
+    cmd = argv[0]
+    if cmd not in COMMANDS:
+        fail(f"unknown command: {cmd} (try --help)")
+    COMMANDS[cmd](argv[1:])
+
+
+if __name__ == "__main__":
+    main()
