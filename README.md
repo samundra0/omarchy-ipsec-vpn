@@ -78,8 +78,24 @@ is made, so uninstall can undo exactly those and nothing else.
    DH group), so values can be copied across field by field.
 4. **Save**, then **Connect**. Approve the password prompt.
 
+With several profiles, the list in the panel is the selector: click one (or
+move to it with the arrows) and press **Connect**.
+
 Right-click the bar icon to disconnect. Keyboard: arrows move between
 profiles, Enter connects, Esc closes.
+
+### Sharing a profile
+
+- **Export** (in a profile's editor) saves its settings to
+  `~/Downloads/<name>.ipsecvpn.json`. The file never contains the pre-shared
+  key, username, password or one-time-code secret, so it is safe to pass
+  around; hand out the key separately.
+- **Import** (the file icon next to **+**) opens a file picker. The imported
+  profile gets a new name if one is taken. Open it with the gear icon and
+  enter the pre-shared key (and login, if you save it) before connecting.
+
+From a terminal: `~/.config/omarchy/plugins/ipsec.panel/ipsecctl export <id>`
+and `... import <file>`.
 
 ### IKEv1 on Arch
 

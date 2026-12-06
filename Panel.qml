@@ -30,6 +30,8 @@ Panel {
   property bool busy: false
   property string pendingAction: ""
   property string actionError: ""
+  // Result of an export or import, shown under the hero like an error.
+  property string actionInfo: ""
   property var editing: null
   property var draft: null
   property string editingId: ""
@@ -150,6 +152,7 @@ Panel {
   function runAction(args) {
     if (actionProc.running) return
     actionError = ""
+    actionInfo = ""
     pendingAction = String(args[0])
     actionProc.pendingActionWasDoctor = String(args[0]) === "setup"
     busy = true
@@ -331,7 +334,20 @@ Panel {
     root.showAdvanced = false
   }
 
-  function addProfile() { actionError = ""; startEdit(blankProfile()) }
+  function addProfile() { actionError = ""; actionInfo = ""; startEdit(blankProfile()) }
+
+  // Export writes ~/Downloads/<name>.ipsecvpn.json without the pre-shared
+  // key or the login; import asks the desktop's file chooser for a file.
+  function runFile(kind, args) {
+    if (fileProc.running) return
+    actionError = ""
+    actionInfo = ""
+    fileProc.kind = kind
+    fileProc.command = ["python3", helper].concat(args)
+    fileProc.running = true
+  }
+  function exportProfile(id) { runFile("export", ["export", String(id)]) }
+  function importProfile() { runFile("pick", ["pick-file"]) }
 
   function deleteProfile() {
     if (!root.draft || root.draft._isNew) return
@@ -528,6 +544,29 @@ Panel {
   }
 
   Process {
+    id: fileProc
+    property string kind: ""
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var r = root.parse(text)
+        if (!r) { root.actionError = strings.t("files.failed"); return }
+        if (r.ok === false) { root.actionError = String(r.error || ""); return }
+        if (fileProc.kind === "pick") {
+          // The picked path goes straight to import, after this process ends.
+          if (r.path) Qt.callLater(function() { root.runFile("import", ["import", String(r.path)]) })
+        } else if (fileProc.kind === "import") {
+          var names = (r.imported || []).map(function(p) { return String(p.name) }).join(", ")
+          root.actionInfo = strings.t("files.imported").arg(names)
+        } else if (fileProc.kind === "export") {
+          root.actionInfo = strings.t("files.exported").arg(String(r.path || ""))
+        }
+      }
+    }
+    onExited: if (fileProc.kind === "import") root.refreshProfiles()
+  }
+
+  Process {
     id: saveProc
     stdout: StdioCollector {
       waitForEnd: true
@@ -675,6 +714,16 @@ Panel {
           maximumLineCount: 4
           font.pixelSize: Style.font.bodySmall
           text: root.actionError
+        }
+        QQC.Label {
+          visible: root.actionInfo !== "" && root.actionError === ""
+          width: parent.width
+          textFormat: Text.PlainText
+          color: root.bar.foreground
+          opacity: 0.8
+          wrapMode: Text.Wrap
+          font.pixelSize: Style.font.bodySmall
+          text: root.actionInfo
         }
 
         // ---------- Connect credentials (only when the profile needs them) ----------
@@ -896,6 +945,18 @@ Panel {
             text: strings.t("profiles.header")
             foreground: root.bar.foreground
             fontFamily: root.bar.fontFamily
+          }
+          PanelActionButton {
+            id: importButton
+            anchors.right: addButton.left
+            anchors.verticalCenter: parent.verticalCenter
+            // md-file-import (U+F0220)
+            iconText: "\u{F0220}"
+            tooltipText: strings.t("files.import")
+            enabled: !root.busy && !fileProc.running
+            foreground: root.bar.foreground
+            fontFamily: root.bar.fontFamily
+            onClicked: root.importProfile()
           }
           PanelActionButton {
             id: addButton
@@ -1279,8 +1340,23 @@ Panel {
             onClicked: root.closeEditor()
           }
         }
+        // Shares the saved settings (not unsaved edits), never the key or login.
+        Button {
+          id: exportButton
+          anchors.right: deleteButton.left
+          anchors.rightMargin: Style.space(8)
+          visible: root.draft !== null && root.draft._isNew !== true
+          text: strings.t("files.export")
+          tooltipText: strings.t("files.exportHint")
+          enabled: !fileProc.running
+          foreground: root.bar.foreground
+          fontFamily: root.bar.fontFamily
+          bordered: true
+          onClicked: root.exportProfile(root.draft.id)
+        }
         // Destructive action kept apart from Save/Cancel.
         Button {
+          id: deleteButton
           anchors.right: parent.right
           visible: root.draft !== null && root.draft._isNew !== true
           text: root.confirmDelete ? strings.t("editor.confirmDelete") : strings.t("editor.delete")
@@ -1388,8 +1464,11 @@ Panel {
         id: fieldInput
         width: parent.width
         foreground: root.bar.foreground
-        font.pixelSize: Style.font.body
-        echoMode: password ? TextInput.Password : TextInput.Normal
+        // The shell's TextField has its own `password`, which shadows ours here.
+        password: field.password
+        // Same dot spacing as the shell's, without reading font.pixelSize back
+        // (that loops when the field starts out filled).
+        font.letterSpacing: field.password && text.length > 0 ? Math.round(Style.font.body * 0.25) : 0
         placeholderText: placeholder
         onActiveFocusChanged: if (activeFocus) root.ensureVisible(field)
         onTextChanged: {

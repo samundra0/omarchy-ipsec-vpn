@@ -81,6 +81,12 @@
   "editor.keyLife": "Key life (seconds)",
   "editor.dpdInterval": "Dead peer detection interval (seconds)",
   "editor.otpMode": "Send the code",
-  "editor.otpRound": "Second prompt (FortiToken)",
-  "editor.otpAppend": "Added to password"
+  "editor.otpRound": "Second prompt",
+  "editor.otpAppend": "After password",
+  "files.import": "Import a profile",
+  "files.export": "Export",
+  "files.exportHint": "Save these settings to Downloads to share. The pre-shared key and your login are left out.",
+  "files.exported": "Saved to %1. The pre-shared key and your login are not in the file.",
+  "files.imported": "Imported %1. Add the pre-shared key and your login under Configure.",
+  "files.failed": "The file action failed."
 }

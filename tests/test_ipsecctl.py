@@ -9,6 +9,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import contextlib
 import os
 import sys
 import tempfile
@@ -646,6 +647,70 @@ class ParseSas(unittest.TestCase):
         self.assertEqual(st["bytesSent"], 16294)
         # Another profile's tunnel does not light this one.
         self.assertFalse(self.ctl.parse_sas(text, "other")["connected"])
+
+
+class ExportImport(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.ctl = load_ctl(os.path.join(cls.tmp.name, "c"), os.path.join(cls.tmp.name, "s"))
+
+    def test_export_has_no_secrets_and_no_saved_login(self):
+        p = self.ctl.normalize_profile(dict(BASE, xauth="save", token="123456"))
+        doc = self.ctl.export_document(p)
+        self.assertEqual(doc["format"], "ipsec-vpn-profile")
+        for key in ("psk", "user", "pass", "token", "id"):
+            self.assertNotIn(key, doc["profile"])
+        self.assertEqual(doc["profile"]["xauth"], "prompt")
+        self.assertEqual(doc["profile"]["gateway"], "203.0.113.10")
+        self.assertEqual(doc["profile"]["dh"], ["modp2048"])
+
+    def test_import_round_trip_gets_a_free_id_and_name(self):
+        p = self.ctl.normalize_profile(BASE)
+        doc = json.loads(json.dumps(self.ctl.export_document(p)))
+        first = self.ctl.import_profiles(doc, {})[0]
+        self.assertEqual((first["id"], first["name"]), ("corp", "Corp"))
+        again = self.ctl.import_profiles(doc, {"corp": first})[0]
+        self.assertEqual((again["id"], again["name"]), ("corp-2", "Corp (2)"))
+        self.assertEqual(again["psk"], "")
+        self.assertEqual(again["user"], "")
+
+    def test_import_ignores_secrets_in_a_hand_made_file(self):
+        doc = {"format": "ipsec-vpn-profile", "version": 1,
+               "profile": {"name": "Lab", "gateway": "198.51.100.7",
+                           "psk": "leaked", "user": "bob", "pass": "pw",
+                           "token": "1", "xauth": "save"}}
+        prof = self.ctl.import_profiles(doc, {})[0]
+        self.assertEqual((prof["psk"], prof["user"], prof["pass"], prof["token"]),
+                         ("", "", "", ""))
+        self.assertEqual(prof["xauth"], "prompt")
+
+    def test_import_rejects_other_files_and_bad_profiles(self):
+        for doc in ({}, {"format": "forticlient"}, [],
+                    {"format": "ipsec-vpn-profile", "version": 2, "profile": {}},
+                    {"format": "ipsec-vpn-profile", "version": 1, "profiles": []},
+                    {"format": "ipsec-vpn-profile", "version": 1,
+                     "profile": {"name": "x", "gateway": "203.0.113.1; rm"}}):
+            with self.assertRaises(SystemExit):
+                self.ctl.import_profiles(doc, {})
+
+    def test_export_and_import_commands_write_and_read_files(self):
+        out = os.path.join(self.tmp.name, "dl")
+        self.ctl.save_store({"active": "corp", "profiles": {
+            "corp": self.ctl.normalize_profile(BASE)}})
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit):
+            self.ctl.cmd_export(["corp", "--dir", out])
+        path = json.loads(buf.getvalue())["path"]
+        self.assertEqual(os.path.basename(path), "Corp.ipsecvpn.json")
+        with open(path) as f:
+            self.assertNotIn("secret-psk", f.read())
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit):
+            self.ctl.cmd_import([path])
+        self.assertEqual(json.loads(buf.getvalue())["imported"],
+                         [{"id": "corp-2", "name": "Corp (2)"}])
+        self.assertIn("corp-2", self.ctl.load_store()["profiles"])
 
 
 class SaveFlow(unittest.TestCase):

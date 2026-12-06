@@ -45,6 +45,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.parse
 
 APP = "ipsec-vpn"
 PLUGIN_ID = "ipsec.panel"
@@ -362,6 +363,174 @@ def cmd_delete(args):
     if os.path.exists(staged):
         os.remove(staged)
     emit({"ok": True, "deleted": ident, "active": store["active"]})
+
+
+# ------------------------------------------------------- export / import ----
+
+EXPORT_FORMAT = "ipsec-vpn-profile"
+# Never written to an export, never read from an import: the gateway's
+# pre-shared key and the person's own login. Whoever imports adds the key.
+PRIVATE_KEYS = ("psk", "user", "pass", "token")
+IMPORT_MAX_BYTES = 256 * 1024
+
+
+def download_dir():
+    """The XDG download folder (~/.config/user-dirs.dirs), else ~/Downloads."""
+    path = os.path.join(HOME, "Downloads")
+    try:
+        with open(os.path.join(os.environ.get("XDG_CONFIG_HOME",
+                               os.path.join(HOME, ".config")), "user-dirs.dirs")) as f:
+            m = re.search(r'^XDG_DOWNLOAD_DIR="([^"]+)"', f.read(), re.M)
+        if m:
+            path = m.group(1).replace("$HOME", HOME)
+    except OSError:
+        pass
+    return path
+
+
+def export_document(profile):
+    """A shareable copy of one profile: settings only, no secrets, no id."""
+    shared = {k: v for k, v in profile.items()
+              if k not in PRIVATE_KEYS and k != "id" and not k.startswith("_")}
+    if shared.get("xauth") == "save":
+        shared["xauth"] = "prompt"  # no saved login travels with it
+    return {"format": EXPORT_FORMAT, "version": 1, "profile": shared}
+
+
+def import_profiles(doc, existing):
+    """Profiles from an export document, ready to save: validated, secrets
+    dropped, given an id and a name no existing profile uses. `existing`
+    is the store's {id: profile}. Fails on anything else."""
+    if not isinstance(doc, dict) or doc.get("format") != EXPORT_FORMAT:
+        fail("not an IPsec VPN profile export (format is not "
+             f"{EXPORT_FORMAT!r})")
+    if doc.get("version") != 1:
+        fail(f"unsupported export version: {doc.get('version')!r}")
+    items = doc.get("profiles") if "profiles" in doc else [doc.get("profile")]
+    if not isinstance(items, list) or not items or len(items) > 50:
+        fail("export holds no profiles")
+    ids = set(existing)
+    names = {str(p.get("name", "")) for p in existing.values()}
+    out = []
+    for item in items:
+        if not isinstance(item, dict):
+            fail("a profile in the export is not an object")
+        clean = {k: v for k, v in item.items()
+                 if k not in PRIVATE_KEYS and k != "id"}
+        base = str(clean.get("name") or clean.get("gateway") or "").strip()[:64]
+        clean["name"] = base
+        prof = normalize_profile(clean)  # derives the id from the name
+        name, n = base, 2
+        while name in names:
+            name = f"{base} ({n})"
+            n += 1
+        prof["name"] = name
+        ident, n = prof["id"], 2
+        while ident in ids:
+            suffix = f"-{n}"
+            ident = prof["id"][:32 - len(suffix)].rstrip("-") + suffix
+            n += 1
+        prof["id"] = ident
+        if prof.get("xauth") == "save":
+            prof["xauth"] = "prompt"
+        ids.add(ident)
+        names.add(name)
+        out.append(prof)
+    return out
+
+
+def cmd_export(args):
+    ident = args[0] if args else ""
+    store = load_store()
+    if ident not in store["profiles"]:
+        fail(f"no such profile: {ident}")
+    out_dir = args[args.index("--dir") + 1] if "--dir" in args[:-1] else download_dir()
+    profile = store["profiles"][ident]
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "-", str(profile.get("name") or ident)).strip("-") or ident
+    os.makedirs(out_dir, exist_ok=True)
+    path, n = os.path.join(out_dir, f"{slug}.ipsecvpn.json"), 2
+    while os.path.exists(path):
+        path = os.path.join(out_dir, f"{slug}-{n}.ipsecvpn.json")
+        n += 1
+    with open(path, "w") as f:
+        json.dump(export_document(profile), f, indent=2)
+        f.write("\n")
+    emit({"ok": True, "id": ident, "path": path})
+
+
+def cmd_import(args):
+    path = args[0] if args else ""
+    if not path:
+        fail("import needs a file")
+    try:
+        if os.path.getsize(path) > IMPORT_MAX_BYTES:
+            fail("file is too large for a profile export")
+        with open(path) as f:
+            doc = json.load(f)
+    except (OSError, ValueError) as e:
+        fail(f"cannot read {path}: {e}")
+    store = load_store()
+    added = import_profiles(doc, store["profiles"])
+    for prof in added:
+        store["profiles"][prof["id"]] = prof
+    if not store.get("active") and added:
+        store["active"] = added[0]["id"]
+    save_store(store)
+    emit({"ok": True, "imported": [{"id": p["id"], "name": p["name"]} for p in added]})
+
+
+def cmd_pick_file(args):
+    """Ask the desktop's file chooser (xdg-desktop-portal) for a profile
+    export to import. Optional: needs PyGObject, which only this command
+    imports, so the rest of ipsecctl stays stdlib-only."""
+    try:
+        import gi
+        gi.require_version("Gio", "2.0")
+        from gi.repository import Gio, GLib
+    except (ImportError, ValueError):
+        fail("no file picker (python-gobject is not installed); "
+             "run: ipsecctl import FILE")
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    token = f"ipsecvpn{os.getpid()}"
+    sender = bus.get_unique_name()[1:].replace(".", "_")
+    request = f"/org/freedesktop/portal/desktop/request/{sender}/{token}"
+    loop, result = GLib.MainLoop(), {}
+
+    def on_response(_conn, _sender, _path, _iface, _signal, params, _data):
+        code, res = params.unpack()
+        result["code"], result["uris"] = code, list(res.get("uris", []))
+        loop.quit()
+
+    bus.signal_subscribe("org.freedesktop.portal.Desktop",
+                         "org.freedesktop.portal.Request", "Response",
+                         request, None, Gio.DBusSignalFlags.NONE,
+                         on_response, None)
+    folder = download_dir()
+    options = {
+        "handle_token": GLib.Variant("s", token),
+        "modal": GLib.Variant("b", True),
+        "filters": GLib.Variant("a(sa(us))", [
+            ("IPsec VPN profiles", [(0, "*.ipsecvpn.json"), (0, "*.json")]),
+            ("All files", [(0, "*")])]),
+    }
+    if os.path.isdir(folder):
+        options["current_folder"] = GLib.Variant("ay", folder.encode() + b"\0")
+    try:
+        bus.call_sync("org.freedesktop.portal.Desktop",
+                      "/org/freedesktop/portal/desktop",
+                      "org.freedesktop.portal.FileChooser", "OpenFile",
+                      GLib.Variant("(ssa{sv})", ("", "Import IPsec VPN profile", options)),
+                      GLib.VariantType("(o)"), Gio.DBusCallFlags.NONE, -1, None)
+    except GLib.Error as e:
+        fail(f"file chooser unavailable: {e.message}")
+    GLib.timeout_add_seconds(900, loop.quit)
+    loop.run()
+    if result.get("code") != 0 or not result.get("uris"):
+        emit({"ok": True, "cancelled": True})
+    uri = result["uris"][0]
+    if not uri.startswith("file://"):
+        fail(f"not a local file: {uri}")
+    emit({"ok": True, "path": urllib.parse.unquote(urllib.parse.urlparse(uri).path)})
 
 
 def cmd_select(args):
@@ -1333,6 +1502,9 @@ COMMANDS = {
     "save": cmd_save,
     "delete": cmd_delete,
     "select": cmd_select,
+    "export": cmd_export,
+    "import": cmd_import,
+    "pick-file": cmd_pick_file,
     "connect": cmd_connect,
     "disconnect": cmd_disconnect,
     "status": cmd_status,
