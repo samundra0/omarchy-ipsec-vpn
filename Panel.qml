@@ -347,6 +347,16 @@ Panel {
     fileProc.running = true
   }
   function exportProfile(id) { runFile("export", ["export", String(id)]) }
+  // A known failure (wrong password, no answer, ...) in the user's language;
+  // otherwise ipsecctl's own summary of the log.
+  function failureText(r) {
+    if (r.reason) {
+      var key = "errors." + r.reason
+      var t = strings.t(key)
+      if (t && t !== key) return t
+    }
+    return String(r.detail || r.error || "")
+  }
   function importProfile() { runFile("pick", ["pick-file"]) }
 
   function deleteProfile() {
@@ -522,7 +532,7 @@ Panel {
       waitForEnd: true
       onStreamFinished: {
         var r = root.parse(text)
-        if (r && r.ok === false) root.actionError = String(r.detail || r.error || "")
+        if (r && r.ok === false) root.actionError = root.failureText(r)
       }
     }
     onExited: {

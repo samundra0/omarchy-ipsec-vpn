@@ -35,7 +35,22 @@
  METHOD(xauth_method_t, initiate_peer, status_t,
  	private_xauth_generic_t *this, cp_payload_t **out)
  {
-@@ -84,12 +110,42 @@
+@@ -57,12 +83,14 @@
+ 	shared_key_t *shared;
+ 	cp_payload_t *cp;
+ 	chunk_t msg;
++	bool prompted = FALSE;
+ 
+ 	enumerator = in->create_attribute_enumerator(in);
+ 	while (enumerator->enumerate(enumerator, &attr))
+ 	{
+ 		if (attr->get_type(attr) == XAUTH_MESSAGE)
+ 		{
++			prompted = TRUE;
+ 			chunk_printable(attr->get_chunk(attr), &msg, '?');
+ 			DBG1(DBG_CFG, "XAuth message: %.*s", (int)msg.len, msg.ptr);
+ 			free(msg.ptr);
+@@ -84,12 +112,55 @@
  							PLV1_CONFIGURATION_ATTRIBUTE, XAUTH_USER_NAME,
  							this->peer->get_encoding(this->peer)));
  				break;
@@ -64,13 +79,26 @@
 -												  this->peer, this->server);
 +				shared = NULL;
 +				if (type == SHARED_EAP && this->password_rounds++ > 0)
-+				{	/* asked again after the password: the one-time code */
++				{
++					/* Asked again after the password. A two-factor gateway
++					 * asks for the one-time code with a prompt (FortiGate:
++					 * "Please enter the 6 digit code ..."); a bare repeat,
++					 * or any request after the code, means the last answer
++					 * was refused. Stop instead of sending the code as a
++					 * password, which only adds failed logins. */
 +					shared = get_otp(this);
-+					if (shared)
++					if (!shared || !prompted || this->password_rounds > 2)
 +					{
-+						DBG1(DBG_IKE, "XAuth asks for a password again, "
-+							 "answering with the one-time code");
++						DBG1(DBG_IKE, "XAuth %s rejected by the gateway",
++							 shared && this->password_rounds > 2 ?
++							 "one-time code" : "password");
++						DESTROY_IF(shared);
++						enumerator->destroy(enumerator);
++						cp->destroy(cp);
++						return FAILED;
 +					}
++					DBG1(DBG_IKE, "XAuth asks for a password again, "
++						 "answering with the one-time code");
 +				}
 +				if (!shared)
 +				{

@@ -88,5 +88,18 @@
   "files.exportHint": "Save these settings to Downloads to share. The pre-shared key and your login are left out.",
   "files.exported": "Saved to %1. The pre-shared key and your login are not in the file.",
   "files.imported": "Imported %1. Add the pre-shared key and your login under Configure.",
-  "files.failed": "The file action failed."
+  "files.failed": "The file action failed.",
+  "errors.cancelled": "The password dialog was cancelled.",
+  "errors.notRunning": "strongSwan isn't running. Run setup from the panel.",
+  "errors.staleDaemon": "strongSwan is still running an older build. Run setup from the panel, or: sudo systemctl restart strongswan",
+  "errors.resolveFailed": "Can't find the gateway. Check the Remote gateway address.",
+  "errors.noAnswer": "No answer from the gateway. Check the address and your internet connection.",
+  "errors.proposals": "The gateway didn't accept the encryption settings. Compare Phase 1 and Phase 2 (proposals, DH groups) with the gateway's.",
+  "errors.pskRejected": "The gateway rejected the pre-shared key (or the Local ID).",
+  "errors.passwordRejected": "The gateway rejected your username or password.",
+  "errors.passwordOrCodeRejected": "The gateway rejected your password or one-time code.",
+  "errors.codeRejected": "The gateway rejected the one-time code. Wait for a new code and try again.",
+  "errors.noCode": "Two-factor is on but no one-time code was given.",
+  "errors.noPassword": "No password was given for the login.",
+  "errors.timedOut": "The gateway didn't finish the connection in time."
 }

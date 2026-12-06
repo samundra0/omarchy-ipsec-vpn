@@ -37,7 +37,17 @@ anything.
   files, no root; missing pieces become steps: build + `pacman -U` via
   `extras/strongswan/build`, the marked `IgnorePkg` line, the
   `/etc/strongswan.d/ipsec-vpn.conf` drop-in, a restart. Package/service steps run only when needed, so a
-  pre-existing strongSwan is never recorded as ours.
+  pre-existing strongSwan is never recorded as ours. The service step is
+  `enable` then `restart`, never `enable --now`: a charon left running after
+  its package was removed keeps the old build, and `charon_is_stale()`
+  (process start vs. the pacman db entry) makes doctor fail and setup
+  restart it. A rebuild over setup's own build keeps the record's
+  `replaced`. The build prints makepkg's `==>` stages and a file counter;
+  everything else goes to `<build dir>/build.log` (`VERBOSE=1` shows all).
+- Connect failures: `explain_failure()` maps the swanctl log to a `reason`
+  (`passwordRejected`, `codeRejected`, `pskRejected`, `noAnswer`, ...) that
+  the panel shows as `errors.<reason>`; `FAILURE_MESSAGES` and `en.json`
+  must stay equal (a test checks).
 - `uninstall`: `uninstall_plan()` (pure, tested) turns the record into steps:
   tunnels down + configs unloaded (while the helper still exists), helper /
   policy / sudoers removed, service disabled only if recorded, packages
@@ -128,10 +138,15 @@ user or key. Do **not**, without the user asking: connect a real tunnel, run
   password; stock strongSwan resends the password there and the login loops.
   Profiles with `otpMode: "round"` render the code as its own secret
   `xauth-<id>-otp { id = "<user>#otp" }`, which only a strongSwan with the
-  xauth-generic patch from the author's local build (`xauth-generic-otp.patch`)
-  reads. Arch's strongswan 6.x is also built without IKEv1 (`--enable-ikev1`
-  is off by default since 6.0, and xauth-generic goes with it), so IKEv1 on
-  Arch needs a rebuilt package anyway. Not yet confirmed against a real
-  FortiGate; email/SMS codes (sent only after the password round) would need
-  an interactive prompt instead.
+  xauth-generic patch (`extras/strongswan/xauth-generic-otp.patch`, pkgrel
+  3.3) reads. Arch's strongswan 6.x is also built without IKEv1
+  (`--enable-ikev1` is off by default since 6.0, and xauth-generic goes with
+  it), so IKEv1 on Arch needs a rebuilt package anyway. Confirmed against a
+  real FortiGate: the code request carries an X_MSG prompt ("Please enter the
+  6 digit code ..."); a wrong password is re-asked *without* one. So the patch
+  answers round 2 with the code only when prompted and otherwise logs
+  "XAuth password rejected by the gateway" and fails; any round after the
+  code logs "XAuth one-time code rejected by the gateway". setup detects the
+  current patch by that string. Email/SMS codes (sent only after the
+  password round) would need an interactive prompt instead.
 - Only English strings ship.

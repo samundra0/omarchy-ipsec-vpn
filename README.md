@@ -107,9 +107,13 @@ For IKEv1 gateways, rebuild Arch's `strongswan` package with `--enable-ikev1`
 The **Second prompt** two-factor mode additionally needs xauth-generic to read
 the code from a separate `<user>#otp` secret, which stock strongSwan does not
 do; it is a small patch to `src/libcharon/plugins/xauth_generic/xauth_generic.c`.
+The patch also stops at once when the gateway asks again instead of accepting
+(a wrong password or code), so the panel says so instead of waiting.
 **Setup does all of this for you** when the installed strongSwan lacks IKEv1
 or the patch: it rebuilds Arch's own package with `extras/strongswan/build`
-(a few minutes; its build dependencies are removed again), installs it,
+(a few minutes; its build dependencies are removed again; the terminal shows
+the build's stages, and the compiler output goes to
+`~/.local/share/ipsec-vpn/strongswan-build/build.log`), installs it,
 holds it, and enables split tunnels (below). Each change is recorded, and
 uninstall reverses it: the hold and the setting go, and Arch's `strongswan`
 is reinstalled.
@@ -139,16 +143,19 @@ networks (`10.0.0.0/8, 192.168.10.0/24`).
 
 ## Troubleshooting
 
-When a connect fails, the panel shows the cause from strongSwan. The full output
-of the last action is in `~/.local/state/ipsec-vpn/last-action.log`; live
-detail with `sudo journalctl -fu strongswan`.
+When a connect fails, the panel says why in one sentence when it recognizes
+the cause, and shows strongSwan's own lines otherwise. The full output of the
+last action is in `~/.local/state/ipsec-vpn/last-action.log`; live detail
+with `sudo journalctl -fu strongswan`.
 
-| Error | Meaning |
+| Panel says | Meaning |
 |---|---|
-| `NO_PROPOSAL_CHOSEN` / `no acceptable proposal` | Phase 1 or 2 algorithms or DH group don't match: fix them in **Advanced Settings**. |
-| `AUTHENTICATION_FAILED` before the login | Wrong pre-shared key or Local ID; or the gateway wants aggressive mode. |
-| XAuth failed | Wrong username/password/code. |
-| Timeout, no answer | Gateway unreachable, UDP 500/4500 blocked, or a wrong gateway address. |
+| The gateway rejected your username or password | The gateway asked for the password again. With two-factor in **Added to password** mode, the code may be the wrong part. |
+| The gateway rejected the one-time code | The password was accepted; the code was wrong or expired. Wait for the next one. |
+| The gateway rejected the pre-shared key (or the Local ID) | The gateway went silent or refused right after the key exchange. Or it wants aggressive mode. |
+| The gateway didn't accept the encryption settings | Phase 1 or 2 algorithms or DH group don't match: fix them in **Advanced Settings**. |
+| No answer from the gateway | Gateway unreachable, UDP 500/4500 blocked, or a wrong gateway address. |
+| strongSwan is still running an older build | The package changed but the service wasn't restarted. Run setup, or `sudo systemctl restart strongswan`. |
 
 Several failed attempts in a row can get your address temporarily blocked by
 the gateway.

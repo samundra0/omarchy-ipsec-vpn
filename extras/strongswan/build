@@ -5,13 +5,18 @@
 # default since 6.0, and xauth-generic goes with it). This rebuilds the
 # official package from Arch's packaging repo, pinned to the commit the
 # patches were made against, with three changes (PKGBUILD.diff):
-#   --enable-ikev1 --enable-xauth-generic, pkgrel 3.2, and
+#   --enable-ikev1 --enable-xauth-generic, pkgrel 3.3, and
 #   xauth-generic-otp.patch: answer a gateway's second XAuth prompt (the
 #   one-time code, FortiGate + FortiToken/Authenticator) from the
-#   "<user>#otp" secret that ipsecctl writes for otpMode "round".
+#   "<user>#otp" secret that ipsecctl writes for otpMode "round", and stop
+#   with "XAuth password/one-time code rejected by the gateway" when the
+#   gateway asks again instead of accepting.
+#
+# The compiler output goes to <workdir>/build.log; the terminal shows the
+# stages and a file count. VERBOSE=1 shows everything.
 #
 # Usage: extras/strongswan/build [workdir]   (default ~/code/strongswan-ikev1)
-# Then:  sudo pacman -U <workdir>/pkg/strongswan-6.1.0-3.2-*.pkg.tar.zst
+# Then:  sudo pacman -U <workdir>/pkg/strongswan-6.1.0-3.3-*.pkg.tar.zst
 #        and add `IgnorePkg = strongswan` to /etc/pacman.conf, or the next
 #        upgrade brings back the build without IKEv1.
 set -eu
@@ -19,16 +24,68 @@ HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 WORK="${1:-$HOME/code/strongswan-ikev1}"
 REPO=https://gitlab.archlinux.org/archlinux/packaging/packages/strongswan.git
 PIN=c2c6871   # upgpkg: 6.1.0-3
+LOG="$WORK/build.log"
+VERBOSE="${VERBOSE:-}"
 
 mkdir -p "$WORK"
+: >"$LOG"
+start=$(date +%s)
+
+fail() {
+  echo
+  echo "Build failed. Last lines of $LOG:"
+  tail -n 25 "$LOG" | sed 's/^/  | /'
+  exit 1
+}
+
+# step "label" command...: one line on screen, the output in the log.
+step() {
+  label=$1; shift
+  echo "  $label"
+  if [ -n "$VERBOSE" ]; then
+    "$@" 2>&1 | tee -a "$LOG"
+  else
+    "$@" >>"$LOG" 2>&1 || fail
+  fi
+}
+
 if [ ! -d "$WORK/pkg/.git" ]; then
-  git clone -q "$REPO" "$WORK/pkg"
+  step "Downloading Arch's strongswan packaging" git clone -q "$REPO" "$WORK/pkg"
 fi
 cd "$WORK/pkg"
-git checkout -q -f "$PIN"
-git apply "$HERE/PKGBUILD.diff"
-cp "$HERE/xauth-generic-otp.patch" .
+step "Applying the IKEv1 and two-factor changes" sh -c '
+  git checkout -q -f "$1" && git apply "$2/PKGBUILD.diff" &&
+  cp "$2/xauth-generic-otp.patch" .' sh "$PIN" "$HERE"
 # strongSwan's release signing key, shipped in Arch's packaging repo.
-gpg --import keys/pgp/*.asc 2>/dev/null || true
-makepkg -s -r -f --nocheck --noconfirm   # -r: remove the make dependencies again
-ls -1 "$WORK"/pkg/strongswan-6.1.0-3.2-*.pkg.tar.zst | grep -v debug
+gpg --import keys/pgp/*.asc >>"$LOG" 2>&1 || true
+# Packages from an earlier build would be installed along with the new one.
+rm -f "$WORK"/pkg/strongswan-*.pkg.tar.zst
+
+# makepkg's own "==> stage" lines are readable as they are; the compiler
+# lines become a counter. -r removes the make dependencies again; the sudo
+# prompt for installing them goes to the terminal, not to the pipe.
+tty=; [ -t 1 ] && tty=1
+rcfile="$WORK/.makepkg-rc"
+{ makepkg -s -r -f --nocheck --noconfirm --nocolor 2>&1; echo $? >"$rcfile"; } \
+  | tee -a "$LOG" \
+  | if [ -n "$VERBOSE" ]; then cat; else awk -v tty="$tty" '
+      function counted() {
+        if (n == shown) return
+        if (tty) printf "\r\033[K"
+        printf "    compiled %d files\n", n; shown = n; fflush()
+      }
+      /^==> / { counted(); sub(/^==> /, ""); printf "  %s\n", $0; fflush(); next }
+      /^libtool: compile:/ {
+        n++
+        if (tty && n % 5 == 0) { printf "\r\033[K    compiling... %d files", n; fflush() }
+        next
+      }
+      END { counted() }'
+    fi
+rc=$(cat "$rcfile" 2>/dev/null || echo 1)
+rm -f "$rcfile"
+[ "$rc" -eq 0 ] || fail
+
+secs=$(( $(date +%s) - start ))
+pkg=$(ls -1 "$WORK"/pkg/strongswan-6.1.0-3.3-*.pkg.tar.zst | grep -v debug)
+echo "  Built $(basename "$pkg") in $((secs / 60))m $((secs % 60))s (log: $LOG)"

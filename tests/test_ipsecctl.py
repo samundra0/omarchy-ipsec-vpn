@@ -334,6 +334,12 @@ class SetupAndUninstall(unittest.TestCase):
         self.assertIn("systemctl restart strongswan", cmd)
         self.assertNotIn("--now", cmd)
 
+    def test_a_stale_daemon_is_restarted(self):
+        keys = [k for k, _, _ in self.ctl.setup_steps(
+            True, True, "alice", "/home/alice", features=self.DONE, stale=True)]
+        self.assertIn("restart", keys)
+        self.assertNotIn("restart", self.keys(True, True, self.DONE))
+
     def test_build_tools_are_added_for_the_build_and_removed_after(self):
         cmd = self.ctl.setup_steps(False, False, "alice", "/home/alice",
                                    missing_tools=["base-devel", "git"])[0][2]
@@ -719,6 +725,77 @@ class ExportImport(unittest.TestCase):
         self.assertEqual(json.loads(buf.getvalue())["imported"],
                          [{"id": "corp-2", "name": "Corp (2)"}])
         self.assertIn("corp-2", self.ctl.load_store()["profiles"])
+
+
+class ExplainFailure(unittest.TestCase):
+    """Connect failures become one plain sentence (real log shapes, RFC 5737
+    addresses)."""
+    HEAD = ("[IKE] initiating Main Mode IKE_SA corp[1] to 192.0.2.10\n"
+            "[ENC] generating ID_PROT request 0 [ SA V V V V V V ]\n"
+            "[NET] sending packet: from 198.51.100.5[500] to 192.0.2.10[500] (244 bytes)\n")
+    MAIN = (HEAD +
+            "[NET] received packet: from 192.0.2.10[500] to 198.51.100.5[500] (224 bytes)\n"
+            "[ENC] parsed ID_PROT response 0 [ SA V V V V V V V ]\n"
+            "[ENC] generating ID_PROT request 0 [ KE No NAT-D NAT-D ]\n"
+            "[ENC] parsed ID_PROT response 0 [ KE No NAT-D NAT-D ]\n"
+            "[ENC] generating ID_PROT request 0 [ ID HASH ]\n")
+    XAUTH = (MAIN + "[ENC] parsed ID_PROT response 0 [ ID HASH ]\n"
+             "[ENC] parsed TRANSACTION request 1 [ HASH CPRQ(X_TYPE X_USER X_PWD) ]\n"
+             "[ENC] generating TRANSACTION response 1 [ HASH CPRP(X_USER X_PWD) ]\n")
+    MFA = {"mfa": True, "otpMode": "round"}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.ctl = load_ctl(os.path.join(cls.tmp.name, "c"), os.path.join(cls.tmp.name, "s"))
+
+    def reason(self, text, code=1, profile=None):
+        return self.ctl.explain_failure(code, text, profile)[0]
+
+    def test_wrong_password_is_named(self):
+        text = (self.XAUTH + "[ENC] parsed TRANSACTION request 2 [ HASH CPRQ(X_TYPE X_USER X_PWD) ]\n"
+                "[IKE] XAuth password rejected by the gateway\n"
+                "initiate failed: establishing CHILD_SA 'corp' failed")
+        self.assertEqual(self.reason(text, profile=self.MFA), "passwordRejected")
+        # Append mode sent password and code together.
+        self.assertEqual(self.reason(text, profile={"mfa": True, "otpMode": "append"}),
+                         "passwordOrCodeRejected")
+
+    def test_wrong_code_is_named(self):
+        text = (self.XAUTH + "[CFG] XAuth message: Please enter the 6 digit code\n"
+                "[IKE] XAuth asks for a password again, answering with the one-time code\n"
+                "[IKE] XAuth one-time code rejected by the gateway\n")
+        self.assertEqual(self.reason(text, profile=self.MFA), "codeRejected")
+        # The gateway's own XAuth failure status after the code.
+        text = (self.XAUTH + "[IKE] XAuth asks for a password again, answering with the one-time code\n"
+                "[IKE] XAuth authentication of 'alice' (myself) failed\n")
+        self.assertEqual(self.reason(text, profile=self.MFA), "codeRejected")
+
+    def test_silence_from_the_start_is_no_answer(self):
+        text = (self.HEAD + "[IKE] sending retransmit 1 of request message ID 0, seq 1\n"
+                "[IKE] giving up after 5 retransmits\n")
+        self.assertEqual(self.reason(text), "noAnswer")
+        self.assertEqual(self.reason(self.HEAD, code=124), "noAnswer")
+
+    def test_silence_after_our_identity_is_the_key(self):
+        text = self.MAIN + "[IKE] sending retransmit 1 of request message ID 0, seq 3\n"
+        self.assertEqual(self.reason(text, code=124), "pskRejected")
+
+    def test_proposals_cancel_and_stale_daemon(self):
+        self.assertEqual(self.reason(self.HEAD + "[IKE] received NO_PROPOSAL_CHOSEN error notify"),
+                         "proposals")
+        self.assertEqual(self.reason("Error executing command as another user: Request dismissed",
+                                     code=126), "cancelled")
+        self.assertEqual(self.reason("IKE version 1 not supported"), "staleDaemon")
+
+    def test_unknown_failures_fall_back(self):
+        self.assertEqual(self.ctl.explain_failure(1, "something new", {}), (None, None))
+
+    def test_every_reason_has_panel_text(self):
+        with open(os.path.join(os.path.dirname(__file__), "..", "i18n", "en.json")) as f:
+            strings = json.load(f)
+        for reason, text in self.ctl.FAILURE_MESSAGES.items():
+            self.assertEqual(strings.get("errors." + reason), text)
 
 
 class SaveFlow(unittest.TestCase):

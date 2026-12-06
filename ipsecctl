@@ -774,11 +774,119 @@ def cmd_connect(args):
     # Non-zero: report failure and exit 1, so the panel's action handler
     # can tell "connected" from "failed" by exit code, not by re-reading.
     if code != 0:
+        reason, message = explain_failure(code, text, profile)
+        if not reason and charon_is_stale():
+            reason, message = "staleDaemon", FAILURE_MESSAGES["staleDaemon"]
         print(json.dumps({"ok": False, "id": ident, "code": code,
-                          "detail": summarize_error(text), "log": text,
-                          "active": ident}))
+                          "reason": reason or "",
+                          "detail": message or summarize_error(text),
+                          "log": text, "active": ident}))
         sys.exit(1)
     emit({"ok": True, "id": ident, "code": 0, "detail": text, "active": ident})
+
+
+# What the panel shows for a failed connect, by reason (the panel looks the
+# reason up in its translations as errors.<reason> and falls back to these).
+FAILURE_MESSAGES = {
+    "cancelled": "The password dialog was cancelled.",
+    "notRunning": "strongSwan isn't running. Run setup from the panel.",
+    "staleDaemon": "strongSwan is still running an older build. "
+                   "Run setup from the panel, or: sudo systemctl restart strongswan",
+    "resolveFailed": "Can't find the gateway. Check the Remote gateway address.",
+    "noAnswer": "No answer from the gateway. Check the address and your internet connection.",
+    "proposals": "The gateway didn't accept the encryption settings. Compare Phase 1 "
+                 "and Phase 2 (proposals, DH groups) with the gateway's.",
+    "pskRejected": "The gateway rejected the pre-shared key (or the Local ID).",
+    "passwordRejected": "The gateway rejected your username or password.",
+    "passwordOrCodeRejected": "The gateway rejected your password or one-time code.",
+    "codeRejected": "The gateway rejected the one-time code. Wait for a new code and try again.",
+    "noCode": "Two-factor is on but no one-time code was given.",
+    "noPassword": "No password was given for the login.",
+    "timedOut": "The gateway didn't finish the connection in time.",
+}
+
+
+def explain_failure(code, text, profile=None):
+    """(reason, message) for a failed connect from the swanctl/charon log,
+    or (None, None) when nothing known matches. Order matters: the most
+    specific evidence wins."""
+    t = str(text or "")
+    profile = profile or {}
+    code_sent = "answering with the one-time code" in t
+
+    def found(reason):
+        return reason, FAILURE_MESSAGES[reason]
+
+    if code in (126, 127) and re.search(r"dismissed|not authorized", t, re.I):
+        return found("cancelled")
+    if re.search(r"charon\.vici.*failed|connecting to .*vici.* failed", t):
+        return found("notRunning")
+    if re.search(r"IKE version 1 not supported", t):
+        return found("staleDaemon")
+    if re.search(r"XAuth one-time code rejected", t):
+        return found("codeRejected")
+    if re.search(r"XAuth password rejected", t):
+        # In append mode the code went in with the password.
+        if profile.get("mfa") and profile.get("otpMode") == "append":
+            return found("passwordOrCodeRejected")
+        return found("passwordRejected")
+    if re.search(r"XAuth authentication of .* failed", t):
+        if code_sent:
+            return found("codeRejected")
+        if profile.get("mfa"):
+            return found("passwordOrCodeRejected")
+        return found("passwordRejected")
+    if re.search(r"no XAuth one-time code found", t):
+        return found("noCode")
+    if re.search(r"no XAuth password found", t):
+        return found("noPassword")
+    if re.search(r"NO_PROPOSAL_CHOSEN|no acceptable proposal", t, re.I):
+        return found("proposals")
+    if re.search(r"AUTHENTICATION_FAILED|INVALID_HASH_INFORMATION|"
+                 r"INVALID_ID_INFORMATION|integrity check failed", t):
+        return found("pskRejected")
+    if re.search(r"unable to resolve|resolving .* failed|no address found", t, re.I):
+        return found("resolveFailed")
+    if re.search(r"giving up after \d+ retransmits|retransmit", t) or code == 124:
+        if "received packet" not in t:
+            return found("noAnswer")
+        # Silence right after we sent our identity (encrypted with the
+        # pre-shared key) is how IKEv1 gateways answer a key mismatch.
+        sent = re.findall(r"generating ID_PROT request \d+ \[ ([^\]]*)\]", t)
+        if sent and sent[-1].startswith("ID HASH") and "parsed ID_PROT response 0 [ ID HASH" not in t:
+            return found("pskRejected")
+        return found("timedOut")
+    return None, None
+
+
+def charon_is_stale():
+    """True when the running charon started before the installed strongswan
+    package: it still runs the old build (removing or replacing a package
+    does not restart its service)."""
+    try:
+        descs = glob.glob(f"/var/lib/pacman/local/{PKG}-[0-9]*/desc")
+        if not descs:
+            return False
+        installed = max(os.stat(d).st_mtime for d in descs)
+        with open("/proc/stat") as f:
+            btime = next(int(l.split()[1]) for l in f if l.startswith("btime "))
+        hz = os.sysconf("SC_CLK_TCK")
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                with open(f"/proc/{pid}/stat") as f:
+                    stat = f.read()
+            except OSError:
+                continue
+            comm = stat[stat.find("(") + 1:stat.rfind(")")]
+            if comm not in ("charon-systemd", "charon"):
+                continue
+            started = btime + int(stat[stat.rfind(")") + 2:].split()[19]) / hz
+            return started < installed
+    except (OSError, ValueError, StopIteration):
+        pass
+    return False
 
 
 def summarize_error(text):
@@ -1024,14 +1132,16 @@ def file_contains(path, needle):
 def strongswan_features():
     """What the installed strongSwan can do, read from its files (no root):
     ikev1: charon has the IKEv1 XAuth code and xauth-generic is there;
-    otp: xauth-generic answers the second (one-time code) prompt;
+    otp: xauth-generic answers the second (one-time code) prompt and
+         stops when the gateway rejects the password or code;
     unity: cisco_unity = yes in strongswan.conf or a strongswan.d file;
     hold: pacman.conf holds strongswan (IgnorePkg)."""
     xauth = os.path.join(STRONGSWAN_LIB, "plugins", "libstrongswan-xauth-generic.so")
     ikev1 = (os.path.exists(xauth) and
              file_contains(os.path.join(STRONGSWAN_LIB, "libcharon.so.0"),
                            b"XAuth authentication of"))
-    otp = file_contains(xauth, b"%Y#otp")
+    otp = (file_contains(xauth, b"%Y#otp") and
+           file_contains(xauth, b"rejected by the gateway"))
     unity = False
     confs = ["/etc/strongswan.conf"] + sorted(glob.glob("/etc/strongswan.d/*.conf"))
     for path in confs:
@@ -1090,7 +1200,10 @@ def doctor():
     pkg_ok = which_pkg_installed(PKG)
     add(pkg_ok, f"{PKG} package",
         "" if pkg_ok else "strongSwan is not installed", fix="ipsecctl setup")
-    add(service_state("is-active"), "strongSwan service",
+    active = service_state("is-active")
+    stale = active and pkg_ok and charon_is_stale()
+    add(active and not stale, "strongSwan service",
+        "running an older build than the one installed; setup restarts it" if stale else
         "" if pkg_ok else "service state is unknown until the package is installed",
         optional=not pkg_ok, fix="ipsecctl setup")
     # Installed copies must match this plugin's: after a plugin update the
@@ -1107,7 +1220,7 @@ def doctor():
     if pkg_ok:
         add(feat["ikev1"] and feat["otp"], "strongSwan with IKEv1 + two-factor",
             "" if feat["ikev1"] and feat["otp"] else
-            ("IKEv1 is there but not the two-factor prompt patch" if feat["ikev1"]
+            ("IKEv1 is there but not the current two-factor patch" if feat["ikev1"]
              else "this build has no IKEv1 (Arch's default)"),
             fix="ipsecctl setup")
         add(feat["hold"], "strongSwan held from upgrades",
@@ -1176,14 +1289,15 @@ def update_record(packages=(), **flags):
 # ----------------------------------------------------------------- setup ----
 
 def setup_steps(pkg_installed, service_enabled, user=None, home=None,
-                features=None, missing_tools=()):
+                features=None, missing_tools=(), stale=False):
     """The changes setup makes, as (key, description, shell command).
 
     `key` names what the step records for uninstall. Pure (the machine
     state comes in as arguments), so it is unit-tested. `features` is
     strongswan_features() of the installed package (ignored when it is
     not installed); `missing_tools` the build tools (base-devel, git) that
-    are not installed, which the build step adds and removes again."""
+    are not installed, which the build step adds and removes again; `stale`
+    that the running charon is older than the installed package."""
     user = user or getpass.getuser()
     home = home or HOME
     feat = features or {}
@@ -1219,7 +1333,7 @@ def setup_steps(pkg_installed, service_enabled, user=None, home=None,
         # was removed keeps the old build in memory, and --now leaves it be.
         steps.append(("service", "Enable and (re)start the strongSwan service",
                       f"sudo systemctl enable {SERVICE} && sudo systemctl restart {SERVICE}"))
-    elif need_build or not feat.get("unity"):
+    elif need_build or not feat.get("unity") or stale:
         # A running charon keeps the old library and settings until restarted.
         steps.append(("restart", "Restart strongSwan to load the new build and settings",
                       f"sudo systemctl restart {SERVICE}"))
@@ -1255,7 +1369,8 @@ def cmd_setup(args):
     tools = [t for t in ("base-devel", "git") if not which_pkg_installed(t)]
     steps = setup_steps(pkg_installed, service_state("is-enabled"),
                         features=strongswan_features() if pkg_installed else None,
-                        missing_tools=tools)
+                        missing_tools=tools,
+                        stale=pkg_installed and service_state("is-active") and charon_is_stale())
     print(f"IPsec VPN setup: {len(steps)} step(s).\n")
     for _, label, command in steps:
         print(f"  - {label}\n      $ {command}")
@@ -1271,8 +1386,10 @@ def cmd_setup(args):
         if key == "package":
             update_record(packages=[PKG], strongswanBuild=True)
         elif key == "build":
-            # Arch's build was there before: uninstall puts it back.
-            update_record(strongswanBuild=True, replaced=previous or True)
+            # Arch's build was there before: uninstall puts it back. A rebuild
+            # over setup's own build keeps what the record already says.
+            if not read_record().get("strongswanBuild"):
+                update_record(strongswanBuild=True, replaced=previous or True)
         elif key == "hold":
             update_record(hold=True)
         elif key == "unity":
