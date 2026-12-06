@@ -30,5 +30,5 @@ git apply "$HERE/PKGBUILD.diff"
 cp "$HERE/xauth-generic-otp.patch" .
 # strongSwan's release signing key, shipped in Arch's packaging repo.
 gpg --import keys/pgp/*.asc 2>/dev/null || true
-makepkg -s -f --nocheck
+makepkg -s -r -f --nocheck --noconfirm   # -r: remove the make dependencies again
 ls -1 "$WORK"/pkg/strongswan-6.1.0-3.2-*.pkg.tar.zst | grep -v debug

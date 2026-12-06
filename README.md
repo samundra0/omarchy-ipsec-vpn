@@ -52,7 +52,9 @@ From a clone: `bin/install`.
 
 | What | Where |
 |---|---|
-| strongSwan, **only if it isn't installed** | `pacman -S strongswan` |
+| strongSwan **with IKEv1 and the two-factor patch**, only if the installed one lacks them (Arch's lacks IKEv1). Built from Arch's own package in a few minutes; `base-devel` and `git` are added for the build and removed after if you didn't have them | `extras/strongswan/build`, then `pacman -U` |
+| A hold so upgrades keep that build | `IgnorePkg = strongswan` in `/etc/pacman.conf` (marked line) |
+| Split tunnels: ask the gateway which networks go through the VPN | `cisco_unity = yes` in `/etc/strongswan.d/ipsec-vpn.conf` |
 | strongSwan service, **only if it isn't enabled** | `systemctl enable --now strongswan` |
 | Root helper (connect, disconnect, status; nothing else) | `/usr/local/libexec/ipsec-vpn/ipsec-vpn-root` |
 | polkit policy, so the password prompt reads "IPsec VPN wants to…" | `/usr/share/polkit-1/actions/io.github.samundra0.ipsecvpn.policy` |
@@ -89,12 +91,17 @@ For IKEv1 gateways, rebuild Arch's `strongswan` package with `--enable-ikev1`
 The **Second prompt** two-factor mode additionally needs xauth-generic to read
 the code from a separate `<user>#otp` secret, which stock strongSwan does not
 do; it is a small patch to `src/libcharon/plugins/xauth_generic/xauth_generic.c`.
-`extras/strongswan/build` does all of this: it rebuilds Arch's own package
-with IKEv1 and the patch, and prints the file to install with `pacman -U`.
+**Setup does all of this for you** when the installed strongSwan lacks IKEv1
+or the patch: it rebuilds Arch's own package with `extras/strongswan/build`
+(a few minutes; its build dependencies are removed again), installs it,
+holds it, and enables split tunnels (below). Each change is recorded, and
+uninstall reverses it: the hold and the setting go, and Arch's `strongswan`
+is reinstalled.
 
 Gateways that only allow some networks through the VPN (split tunnel) send
 that list in Cisco Unity attributes, as FortiClient expects. strongSwan only
-asks for it with `cisco_unity = yes` in `/etc/strongswan.d/charon.conf`; it
+asks for it with `cisco_unity = yes`, which setup puts in
+`/etc/strongswan.d/ipsec-vpn.conf`; it
 then narrows the tunnel to those networks and routes nothing else through it.
 
 ### Gateway notes
@@ -151,10 +158,15 @@ step and asks first. Or:
 ```
 
 It disconnects and unloads this plugin's tunnels, removes the root helper,
-polkit policy and sudoers entry, turns the strongSwan service off **only if
-setup turned it on**, removes strongSwan **only if setup installed it** (with
-`pacman -Rsu`, and never when another package needs it), deletes profiles,
-logs and the setup record, and removes the plugin from the bar.
+polkit policy and sudoers entry, removes the split-tunnel file and the
+pacman hold, puts Arch's own strongSwan back if setup replaced it, turns the
+strongSwan service off **only if setup turned it on**, removes strongSwan
+**only if setup installed it** (with `pacman -Rsu`, and never when another
+package needs it), deletes logs and the setup record, asks whether to keep
+your profiles, and removes the plugin from the bar.
+
+Use this (or the button), not `omarchy plugin remove ipsec.panel`: Omarchy's
+remove only deletes the plugin folder and cannot undo what setup changed.
 
 `--keep-profiles` keeps `~/.config/ipsec-vpn`; `--all-packages` also removes
 a strongSwan you had installed before.

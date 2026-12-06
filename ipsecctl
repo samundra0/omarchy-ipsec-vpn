@@ -35,6 +35,7 @@ Commands:
 """
 
 import getpass
+import glob
 import ipaddress
 import json
 import os
@@ -67,6 +68,21 @@ POLICY_NAME = "io.github.samundra0.ipsecvpn.policy"
 POLICY_PATH = "/usr/share/polkit-1/actions/" + POLICY_NAME
 SUDOERS_PATH = "/etc/sudoers.d/" + APP
 SWANCTL_CONF_GLOB = "/etc/swanctl/conf.d/" + APP + "-*.conf"
+# What setup adds beyond the helper (each recorded, each undone):
+# a strongSwan built with IKEv1 + the two-factor XAuth patch (Arch builds
+# 6.x without IKEv1), a pacman hold so upgrades don't swap it back, and a
+# strongswan.d drop-in that asks gateways for their split-tunnel networks.
+STRONGSWAN_LIB = "/usr/lib/ipsec"
+BUILD_SCRIPT = os.path.join(os.path.dirname(os.path.realpath(__file__)),
+                            "extras", "strongswan", "build")
+BUILD_DIR = os.path.join(DATA_DIR, "strongswan-build")
+PACMAN_CONF = "/etc/pacman.conf"
+HOLD_MARK = "# ipsec-vpn: keep the strongswan build with IKEv1 (ipsecctl setup)"
+HOLD_LINE = "IgnorePkg = strongswan"
+UNITY_DROPIN = "/etc/strongswan.d/" + APP + ".conf"
+UNITY_CONF = ("# ipsec-vpn: ask IKEv1 gateways for their split-tunnel networks\n"
+              "# (Cisco Unity), the way FortiClient does.\n"
+              "charon {\n    cisco_unity = yes\n}\n")
 SERVICE = "strongswan"
 PKG = "strongswan"
 
@@ -828,6 +844,43 @@ def which_pkg_installed(pkg):
     return subprocess.run(["pacman", "-Q", pkg], capture_output=True).returncode == 0
 
 
+def file_contains(path, needle):
+    try:
+        with open(path, "rb") as f:
+            return needle in f.read()
+    except OSError:
+        return False
+
+
+def strongswan_features():
+    """What the installed strongSwan can do, read from its files (no root):
+    ikev1: charon has the IKEv1 XAuth code and xauth-generic is there;
+    otp: xauth-generic answers the second (one-time code) prompt;
+    unity: cisco_unity = yes in strongswan.conf or a strongswan.d file;
+    hold: pacman.conf holds strongswan (IgnorePkg)."""
+    xauth = os.path.join(STRONGSWAN_LIB, "plugins", "libstrongswan-xauth-generic.so")
+    ikev1 = (os.path.exists(xauth) and
+             file_contains(os.path.join(STRONGSWAN_LIB, "libcharon.so.0"),
+                           b"XAuth authentication of"))
+    otp = file_contains(xauth, b"%Y#otp")
+    unity = False
+    confs = ["/etc/strongswan.conf"] + sorted(glob.glob("/etc/strongswan.d/*.conf"))
+    for path in confs:
+        try:
+            with open(path) as f:
+                if re.search(r"^\s*cisco_unity\s*=\s*yes\b", f.read(), re.M):
+                    unity = True
+        except OSError:
+            pass
+    hold = False
+    try:
+        with open(PACMAN_CONF) as f:
+            hold = bool(re.search(r"^\s*IgnorePkg\s*=.*\bstrongswan\b", f.read(), re.M))
+    except OSError:
+        pass
+    return {"ikev1": ikev1, "otp": otp, "unity": unity, "hold": hold}
+
+
 def service_state(what):
     """systemctl is-active / is-enabled for the strongSwan service."""
     r = subprocess.run(["systemctl", what, SERVICE], capture_output=True, text=True)
@@ -880,6 +933,21 @@ def doctor():
              "outdated": f"out of date (plugin updated): {dest}"}[state],
             fix="ipsecctl setup")
 
+    # Arch's strongswan 6.x has no IKEv1; setup builds one that does.
+    feat = strongswan_features() if pkg_ok else {}
+    if pkg_ok:
+        add(feat["ikev1"] and feat["otp"], "strongSwan with IKEv1 + two-factor",
+            "" if feat["ikev1"] and feat["otp"] else
+            ("IKEv1 is there but not the two-factor prompt patch" if feat["ikev1"]
+             else "this build has no IKEv1 (Arch's default)"),
+            fix="ipsecctl setup")
+        add(feat["hold"], "strongSwan held from upgrades",
+            "" if feat["hold"] else "the next upgrade may replace it with Arch's build",
+            optional=True, fix="ipsecctl setup")
+        add(feat["unity"], "split-tunnel networks from the gateway",
+            "" if feat["unity"] else "cisco_unity is off: everything goes through the tunnel",
+            optional=True, fix="ipsecctl setup")
+
     store_ok, profiles = False, {}
     try:
         store = load_store()
@@ -928,7 +996,7 @@ def update_record(packages=(), **flags):
     rec["packages"] = sorted(set(rec.get("packages", [])) | set(packages))
     for k, v in flags.items():
         if v:
-            rec[k] = True
+            rec[k] = v
     os.makedirs(DATA_DIR, exist_ok=True)
     tmp = SETUP_RECORD + ".tmp"
     with open(tmp, "w") as f:
@@ -938,22 +1006,52 @@ def update_record(packages=(), **flags):
 
 # ----------------------------------------------------------------- setup ----
 
-def setup_steps(pkg_installed, service_enabled, user=None, home=None):
+def setup_steps(pkg_installed, service_enabled, user=None, home=None,
+                features=None, missing_tools=()):
     """The changes setup makes, as (key, description, shell command).
 
     `key` names what the step records for uninstall. Pure (the machine
-    state comes in as arguments), so it is unit-tested."""
+    state comes in as arguments), so it is unit-tested. `features` is
+    strongswan_features() of the installed package (ignored when it is
+    not installed); `missing_tools` the build tools (base-devel, git) that
+    are not installed, which the build step adds and removes again."""
     user = user or getpass.getuser()
     home = home or HOME
+    feat = features or {}
     q = shlex.quote
     sudoers_line = f"{user} ALL=(root) NOPASSWD: {HELPER_PATH} {home} status"
     tmp = SUDOERS_PATH + ".new"  # sudo ignores files with a dot in their name
     steps = []
-    if not pkg_installed:
-        steps.append(("package", f"Install {PKG}", f"sudo pacman -S --needed {PKG}"))
+    need_build = not pkg_installed or not (feat.get("ikev1") and feat.get("otp"))
+    if need_build:
+        # Arch's own package, rebuilt with IKEv1 and the XAuth one-time-code
+        # patch (extras/strongswan); its make dependencies are removed again.
+        build = (f"{q(BUILD_SCRIPT)} {q(BUILD_DIR)}"
+                 f" && sudo pacman -U --noconfirm {q(BUILD_DIR)}/pkg/{PKG}-[0-9]*-x86_64.pkg.tar.zst")
+        if missing_tools:
+            # Only for the build: installed as dependencies, removed after,
+            # whether the build worked or not.
+            tools = " ".join(q(t) for t in missing_tools)
+            build = (f"sudo pacman -S --needed --asdeps --noconfirm {tools}"
+                     f" && ({build}); rc=$?;"
+                     f" sudo pacman -Rns --noconfirm {tools}; [ $rc -eq 0 ]")
+        steps.append(("package" if not pkg_installed else "build",
+                      f"Build and install {PKG} with IKEv1 + two-factor (a few minutes)",
+                      build))
+    if need_build or not feat.get("hold"):
+        steps.append(("hold", f"Hold {PKG} in {PACMAN_CONF} so upgrades keep this build",
+                      f"grep -qE '^[[:space:]]*IgnorePkg[[:space:]]*=.*\\b{PKG}\\b' {PACMAN_CONF}"
+                      f" || sudo sed -i '/^\\[options\\]/a {HOLD_MARK}\\n{HOLD_LINE}' {PACMAN_CONF}"))
+    if not feat.get("unity"):
+        steps.append(("unity", "Ask gateways for their split-tunnel networks (cisco_unity)",
+                      f"printf %s {q(UNITY_CONF)} | sudo install -D -o root -g root -m 0644 /dev/stdin {q(UNITY_DROPIN)}"))
     if not service_enabled:
         steps.append(("service", "Enable and start the strongSwan service",
                       f"sudo systemctl enable --now {SERVICE}"))
+    elif need_build or not feat.get("unity"):
+        # A running charon keeps the old library and settings until restarted.
+        steps.append(("restart", "Restart strongSwan to load the new build and settings",
+                      f"sudo systemctl restart {SERVICE}"))
     steps += [
         ("files", "Install the root helper",
          f"sudo install -D -o root -g root -m 0755 "
@@ -978,7 +1076,15 @@ def cmd_setup(args):
     if args and args[0] == "--terminal":
         open_terminal(["setup"])
         emit({"ok": True, "launched": True})
-    steps = setup_steps(which_pkg_installed(PKG), service_state("is-enabled"))
+    pkg_installed = which_pkg_installed(PKG)
+    previous = ""
+    if pkg_installed:
+        r = subprocess.run(["pacman", "-Q", PKG], capture_output=True, text=True)
+        previous = r.stdout.split()[1] if r.returncode == 0 and len(r.stdout.split()) > 1 else ""
+    tools = [t for t in ("base-devel", "git") if not which_pkg_installed(t)]
+    steps = setup_steps(pkg_installed, service_state("is-enabled"),
+                        features=strongswan_features() if pkg_installed else None,
+                        missing_tools=tools)
     print(f"IPsec VPN setup: {len(steps)} step(s).\n")
     for _, label, command in steps:
         print(f"  - {label}\n      $ {command}")
@@ -992,9 +1098,18 @@ def cmd_setup(args):
             print(f"  failed: {command}")
             sys.exit(1)
         if key == "package":
-            update_record(packages=[PKG])
+            update_record(packages=[PKG], strongswanBuild=True)
+        elif key == "build":
+            # Arch's build was there before: uninstall puts it back.
+            update_record(strongswanBuild=True, replaced=previous or True)
+        elif key == "hold":
+            update_record(hold=True)
+        elif key == "unity":
+            update_record(unity=True)
         elif key == "service":
             update_record(serviceEnabled=True)
+        elif key == "restart":
+            pass
         else:
             update_record(files=True)
     d = doctor()
@@ -1055,6 +1170,11 @@ def required_by_others(pkg, removing):
     return found["Required By"], found["Optional For"]
 
 
+def sed_bre(text):
+    """Escape text for a sed basic regex inside /.../ (no quotes in it)."""
+    return re.sub(r"([\\/.*\[\]^$])", r"\\\1", text)
+
+
 def uninstall_plan(record, opts, present, required):
     """What uninstall does, as (description, shell command or None) steps.
 
@@ -1078,6 +1198,25 @@ def uninstall_plan(record, opts, present, required):
         steps.append(("Remove the root helper, polkit policy and sudoers entry",
                       f"sudo rm -f {q(HELPER_PATH)} {q(POLICY_PATH)} {q(SUDOERS_PATH)}"
                       f" && sudo rmdir --ignore-fail-on-non-empty {q(HELPER_DIR)} 2>/dev/null; true"))
+    # Settings setup added to strongSwan and pacman, then the package it
+    # replaced (with the hold gone first, or pacman would skip it).
+    if record.get("unity"):
+        steps.append(("Remove the split-tunnel setting (cisco_unity drop-in)",
+                      f"sudo rm -f {q(UNITY_DROPIN)}"))
+    if record.get("hold"):
+        steps.append((f"Release the {PKG} hold in {PACMAN_CONF}",
+                      f"sudo sed -i '/^{sed_bre(HOLD_MARK)}$/{{N;/\\n{sed_bre(HOLD_LINE)}$/d}}' {PACMAN_CONF}"))
+    replaced = record.get("replaced")
+    if replaced and PKG not in record.get("packages", []):
+        was = f" {replaced}" if isinstance(replaced, str) else ""
+        steps.append((f"Reinstall Arch's {PKG} (setup replaced{was} with the IKEv1 build)",
+                      f"sudo pacman -S --noconfirm {PKG}"
+                      f" && (systemctl is-active -q {SERVICE}"
+                      f" && sudo systemctl restart {SERVICE} || true)"))
+    elif record.get("unity") and PKG not in record.get("packages", []):
+        steps.append(("Restart strongSwan without the split-tunnel setting",
+                      f"systemctl is-active -q {SERVICE}"
+                      f" && sudo systemctl restart {SERVICE} || true"))
     candidates = list(record.get("packages", []))
     if opts.get("allPackages") and PKG not in candidates:
         candidates.append(PKG)
@@ -1122,6 +1261,15 @@ def cmd_uninstall(args):
         open_terminal(["uninstall"] + [a for a in args
                                       if a in ("--keep-profiles", "--all-packages")])
         emit({"ok": True, "launched": True})
+    # The panel's Uninstall button passes no flags: ask, since a reinstall
+    # would otherwise start without the user's VPN profiles.
+    if (not opts["keepProfiles"] and not yes and not dry
+            and os.path.exists(CONFIG_DIR) and sys.stdin.isatty()):
+        try:
+            answer = input("Keep your VPN profiles for a later reinstall? [Y/n] ")
+            opts["keepProfiles"] = answer.strip().lower() not in ("n", "no")
+        except EOFError:
+            pass
     plugin_dir = PLUGIN_DIR if os.path.basename(PLUGIN_DIR) == PLUGIN_ID else ""
     present = {
         "helper": os.path.exists(HELPER_PATH),
@@ -1137,8 +1285,11 @@ def cmd_uninstall(args):
     for desc, _ in steps:
         print("  -", desc)
     if not record.get("packages") and not opts["allPackages"]:
-        print(f"  ({PKG} was already installed before setup, so it stays."
-              " Add --all-packages to remove it too.)")
+        print(f"  ({PKG} was already installed before setup, so it stays"
+              + (", as Arch's build" if record.get("replaced") else "")
+              + ". Add --all-packages to remove it too.)")
+    if not opts["keepProfiles"]:
+        print("  (Add --keep-profiles to keep your VPN profiles for a reinstall.)")
     if dry:
         return
     if not yes:

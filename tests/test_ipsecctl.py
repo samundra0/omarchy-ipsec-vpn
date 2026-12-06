@@ -307,12 +307,76 @@ class SetupAndUninstall(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.ctl = load_ctl(os.path.join(cls.tmp.name, "c"), os.path.join(cls.tmp.name, "s"))
 
+    DONE = {"ikev1": True, "otp": True, "unity": True, "hold": True}
+
+    def keys(self, installed, enabled, features):
+        return [k for k, _, _ in self.ctl.setup_steps(
+            installed, enabled, "alice", "/home/alice", features=features)]
+
     def test_setup_skips_what_is_already_there(self):
-        keys = [k for k, _, _ in self.ctl.setup_steps(True, True, "alice", "/home/alice")]
-        self.assertNotIn("package", keys)
-        self.assertNotIn("service", keys)
-        keys = [k for k, _, _ in self.ctl.setup_steps(False, False, "alice", "/home/alice")]
-        self.assertEqual(keys[:2], ["package", "service"])
+        self.assertEqual(self.keys(True, True, self.DONE), ["files"] * 3)
+
+    def test_setup_on_a_fresh_machine_builds_holds_and_enables(self):
+        keys = self.keys(False, False, None)
+        self.assertEqual(keys[:4], ["package", "hold", "unity", "service"])
+        cmd = self.ctl.setup_steps(False, False, "alice", "/home/alice")[0][2]
+        self.assertIn("extras/strongswan/build", cmd)
+        self.assertIn("pacman -U --noconfirm", cmd)
+        # The debug package is not installed.
+        self.assertIn("strongswan-[0-9]*-x86_64.pkg.tar.zst", cmd)
+
+    def test_build_tools_are_added_for_the_build_and_removed_after(self):
+        cmd = self.ctl.setup_steps(False, False, "alice", "/home/alice",
+                                   missing_tools=["base-devel", "git"])[0][2]
+        self.assertTrue(cmd.startswith(
+            "sudo pacman -S --needed --asdeps --noconfirm base-devel git && ("))
+        # Removed even when the build fails, and the build's status is kept.
+        self.assertIn("; rc=$?; sudo pacman -Rns --noconfirm base-devel git; [ $rc -eq 0 ]", cmd)
+        plain = self.ctl.setup_steps(False, False, "alice", "/home/alice")[0][2]
+        self.assertNotIn("base-devel", plain)
+
+    def test_setup_replaces_archs_build_without_ikev1(self):
+        stock = {"ikev1": False, "otp": False, "unity": False, "hold": False}
+        self.assertEqual(self.keys(True, True, stock)[:4],
+                         ["build", "hold", "unity", "restart"])
+        # IKEv1 without the two-factor patch is rebuilt too.
+        self.assertIn("build", self.keys(True, True, dict(self.DONE, otp=False)))
+
+    def test_setup_only_adds_the_missing_settings(self):
+        self.assertEqual(self.keys(True, True, dict(self.DONE, unity=False))[:2],
+                         ["unity", "restart"])
+        self.assertEqual(self.keys(True, True, dict(self.DONE, hold=False))[:2],
+                         ["hold", "files"])
+
+    def test_uninstall_reverses_build_hold_and_unity(self):
+        steps = self.plan({"files": True, "hold": True, "unity": True,
+                           "strongswanBuild": True, "replaced": "6.1.0-3"})
+        text = [d + " :: " + (c or "") for d, c in steps]
+        joined = "\n".join(text)
+        self.assertIn("rm -f /etc/strongswan.d/ipsec-vpn.conf", joined)
+        self.assertIn("Release the strongswan hold", joined)
+        self.assertIn("Reinstall Arch's strongswan (setup replaced 6.1.0-3", joined)
+        # The hold goes before the reinstall, or pacman would skip it.
+        idx = lambda needle: next(i for i, t in enumerate(text) if needle in t)
+        self.assertLess(idx("Release the strongswan hold"), idx("Reinstall Arch's"))
+
+    def test_uninstall_of_a_built_fresh_install_removes_instead(self):
+        steps = self.plan({"packages": ["strongswan"], "strongswanBuild": True,
+                           "hold": True, "files": True})
+        joined = "\n".join(d + " :: " + (c or "") for d, c in steps)
+        self.assertNotIn("Reinstall", joined)
+        self.assertIn("pacman -Rsu strongswan", joined)
+
+    def test_uninstall_leaves_settings_setup_did_not_make(self):
+        joined = "\n".join(d for d, _ in self.plan({"files": True}))
+        self.assertNotIn("hold", joined)
+        self.assertNotIn("cisco_unity", joined)
+        self.assertNotIn("Reinstall", joined)
+
+    def test_hold_release_is_a_sed_safe_exact_match(self):
+        cmd = [c for _, c in self.plan({"hold": True}) if c and "sed -i" in c][0]
+        self.assertIn("/^# ipsec-vpn: keep the strongswan build with IKEv1 "
+                      "(ipsecctl setup)$/", cmd)
 
     def test_installed_state(self):
         d = tempfile.mkdtemp(dir=self.tmp.name)
@@ -338,7 +402,8 @@ class SetupAndUninstall(unittest.TestCase):
                         branch.index("--initiate --child"))
 
     def test_sudoers_entry_is_validated_and_read_only(self):
-        cmds = [c for _, _, c in self.ctl.setup_steps(True, True, "alice", "/home/alice")]
+        cmds = [c for _, _, c in self.ctl.setup_steps(True, True, "alice", "/home/alice",
+                                                      features=self.DONE)]
         sudoers = [c for c in cmds if "sudoers" in c][0]
         self.assertIn("visudo -cqf", sudoers)
         # Exactly one command, the read-only status subcommand.

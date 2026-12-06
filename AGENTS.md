@@ -31,7 +31,12 @@ anything.
   hook); opens `setup` in a terminal once, marker in `~/.local/share/ipsec-vpn`.
 - `setup`: one `sudo -v`, then each step; every step is recorded in
   `~/.local/share/ipsec-vpn/setup.json` as it completes (`packages`,
-  `serviceEnabled`, `files`). Package/service steps run only when needed, so a
+  `serviceEnabled`, `files`, `strongswanBuild`, `replaced` = the Arch
+  version it replaced, `hold`, `unity`). `strongswan_features()` reads the
+  installed build (IKEv1, the `#otp` patch, cisco_unity, IgnorePkg) from
+  files, no root; missing pieces become steps: build + `pacman -U` via
+  `extras/strongswan/build`, the marked `IgnorePkg` line, the
+  `/etc/strongswan.d/ipsec-vpn.conf` drop-in, a restart. Package/service steps run only when needed, so a
   pre-existing strongSwan is never recorded as ours.
 - `uninstall`: `uninstall_plan()` (pure, tested) turns the record into steps:
   tunnels down + configs unloaded (while the helper still exists), helper /

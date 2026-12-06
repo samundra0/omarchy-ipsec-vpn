@@ -17,7 +17,7 @@ mkdir -p "$DEST"
 for f in ipsecctl Panel.qml manifest.json LICENSE README.md; do
   cp "$ROOT/$f" "$DEST/$f"
 done
-for d in i18n system bin; do
+for d in i18n system bin extras; do
   rm -rf "$DEST/$d"
   cp -r "$ROOT/$d" "$DEST/$d"
 done
