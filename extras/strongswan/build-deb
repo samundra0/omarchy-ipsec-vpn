@@ -1,0 +1,84 @@
+#!/bin/sh
+# Rebuild Debian/Ubuntu's strongswan source package with the two-factor
+# XAuth patch (xauth-generic-otp.patch). Debian and Ubuntu already build
+# strongSwan with IKEv1 and xauth-generic; only the patch is missing.
+#
+# The source comes from the distro's own archive through a private apt
+# setup in the work dir (deb-src entries derived from the enabled deb ones),
+# so /etc/apt is not touched. Build dependencies that were not installed are
+# removed again afterwards. The version gets a "+ipsecvpn1" suffix.
+#
+# The compiler output goes to <workdir>/build.log; the terminal shows the
+# stages and a file count. VERBOSE=1 shows everything.
+#
+# Usage: extras/strongswan/build-deb <workdir>
+# Then:  the .debs in <workdir>/out (ipsecctl setup installs and holds them)
+set -eu
+HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+WORK="${1:?usage: build-deb <workdir>}"
+LOG="$WORK/build.log"
+VERBOSE="${VERBOSE:-}"
+SUFFIX=+ipsecvpn1
+SUDO=sudo; [ "$(id -u)" -eq 0 ] && SUDO=
+
+. "$HERE/build-common.sh"
+
+rm -rf "$WORK/apt" "$WORK/src" "$WORK/out"
+mkdir -p "$WORK/apt/lists/partial" "$WORK/apt/cache/archives/partial" \
+         "$WORK/apt/sources.list.d" "$WORK/src" "$WORK/out"
+: >"$LOG"
+start=$(date +%s)
+
+# deb-src twins of the enabled archives, in both apt formats.
+for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do
+  [ -f "$f" ] || continue
+  sed -n 's/^[[:space:]]*deb[[:space:]]/deb-src /p' "$f"
+done >"$WORK/apt/sources.list"
+for f in /etc/apt/sources.list.d/*.sources; do
+  [ -f "$f" ] || continue
+  sed 's/^Types:.*/Types: deb-src/' "$f" >"$WORK/apt/sources.list.d/$(basename "$f")"
+done
+APT_OPTS="-o Dir::Etc::SourceList=$WORK/apt/sources.list
+ -o Dir::Etc::SourceParts=$WORK/apt/sources.list.d
+ -o Dir::State::Lists=$WORK/apt/lists
+ -o Dir::Cache=$WORK/apt/cache
+ -o Debug::NoLocking=1"
+
+step "Reading the source package index" apt-get $APT_OPTS update
+# The source of the strongswan that is installed (or would be).
+VERSION=$(dpkg-query -W -f '${Version}' strongswan-libcharon 2>/dev/null ||
+          apt-cache policy strongswan-libcharon | sed -n 's/^ *Candidate: //p')
+cd "$WORK/src"
+step "Downloading strongswan $VERSION source" \
+  apt-get $APT_OPTS source --download-only "strongswan=$VERSION"
+step "Unpacking" sh -c 'dpkg-source -x --no-check strongswan_*.dsc tree'
+cd tree
+step "Applying the two-factor patch" patch -Np1 -i "$HERE/xauth-generic-otp.patch"
+# A local version above the distro's, so apt sees ours as installed.
+{
+  printf 'strongswan (%s%s) UNRELEASED; urgency=medium\n\n' "$VERSION" "$SUFFIX"
+  printf '  * xauth-generic: answer the one-time-code prompt (swanlink).\n\n'
+  printf ' -- swanlink <swanlink@localhost>  %s\n\n' "$(date -R)"
+  cat debian/changelog
+} >debian/changelog.new && mv debian/changelog.new debian/changelog
+
+before="$WORK/pkgs-before"
+dpkg-query -W -f '${Package}\n' | sort >"$before"
+cleanup() {
+  added=$(dpkg-query -W -f '${Package}\n' | sort | comm -13 "$before" -)
+  [ -n "$added" ] || return 0
+  echo "  Removing build dependencies"
+  # shellcheck disable=SC2086
+  $SUDO apt-get -y purge $added >>"$LOG" 2>&1 || true
+  $SUDO apt-get -y autoremove --purge >>"$LOG" 2>&1 || true
+}
+trap cleanup EXIT
+# The system's own package lists (the private ones hold only sources).
+step "Installing build dependencies (removed again after)" \
+  $SUDO apt-get -y --no-install-recommends build-dep ./
+
+echo "  Compiling (a few minutes)"
+DEB_BUILD_OPTIONS="nocheck parallel=$(nproc)" \
+  run_counted dpkg-buildpackage -b -uc -us -j"$(nproc)" || fail
+cp ../*"$SUFFIX"*.deb "$WORK/out/"
+finish "$(ls "$WORK/out" | wc -l) packages in $WORK/out"

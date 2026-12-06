@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install this checkout into the Omarchy shell (development, or installing
 # from a local clone). Everyone else uses
-#   omarchy plugin add https://github.com/samundra0/omarchy-ipsec-vpn --enable
+#   omarchy plugin add https://github.com/samundra0/swanlink --enable
 # which clones into the same place. Either way, the first time the panel
 # loads it opens a terminal that runs `ipsecctl setup` (strongSwan, root
 # helper, polkit policy); setup records what it changed for bin/uninstall.
@@ -34,5 +34,5 @@ fi
 if [ "${1:-}" != "--no-restart" ]; then
   omarchy restart shell >/dev/null 2>&1 || echo "Restart the shell to load the new panel: omarchy restart shell"
 fi
-echo "Installed IPsec VPN to $DEST"
+echo "Installed Swanlink to $DEST"
 echo "Setup opens in a terminal the first time the panel loads (or run: $DEST/ipsecctl setup)."

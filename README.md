@@ -1,10 +1,15 @@
-# IPsec VPN for Omarchy
+# Swanlink
 
-Connect your Omarchy desktop to a company or home-lab **IPsec VPN** from a
-button in the bar: the Linux equivalent of FortiClient, Cisco VPN Client,
+IPsec VPN client for Linux, with two-factor login. Connect your Omarchy desktop to a company or home-lab **IPsec VPN** from a
+button in the bar, or any Arch, Debian/Ubuntu or RHEL-family machine from a
+terminal app ([below](#install)): the Linux equivalent of
+FortiClient, Cisco VPN Client,
 GlobalProtect's IPsec mode or the macOS "Cisco IPSec" VPN type. It is built on
 [strongSwan](https://strongswan.org) (`swanctl`); the panel only draws what the
 helper reports.
+
+Swanlink was called *omarchy-ipsec-vpn* before; files on disk and in `/etc`
+still use the old `ipsec-vpn` name, so machines set up earlier keep working.
 
 - **Profiles**: as many gateways as you like; the active one is remembered.
 - **One click** to connect or disconnect. The bar icon lights up while the
@@ -37,8 +42,17 @@ GlobalProtect SSL: use `openfortivpn` / `openconnect` for those).
 
 ## Install
 
+Swanlink comes in two forms over the same engine: a **bar plugin** for
+Omarchy, and a **terminal app** (`swanlink`) for any Arch, Debian/Ubuntu or
+RHEL-family machine. Both run the same setup, which installs strongSwan,
+rebuilds it with the two-factor patch where needed, and installs a small
+root helper. Setup asks for your sudo password and records every change so
+uninstall can undo it.
+
+### Omarchy (bar plugin)
+
 ```sh
-omarchy plugin add https://github.com/samundra0/omarchy-ipsec-vpn --enable
+omarchy plugin add https://github.com/samundra0/swanlink --enable
 ```
 
 A terminal opens by itself and runs setup; enter your password when it asks.
@@ -48,22 +62,83 @@ bar and press **Run setup**, or run
 
 From a clone: `bin/install`.
 
+### Ubuntu / Debian
+
+```sh
+sudo apt install -y git python3
+git clone https://github.com/samundra0/swanlink
+cd swanlink && ./install.sh
+```
+
+Tested on Ubuntu 24.04; Debian 12, Ubuntu 22.04, Mint and Pop!_OS take the
+same path. Setup installs strongSwan from the distribution, rebuilds its
+source package with the two-factor patch (about 6 minutes) and holds it with
+`apt-mark hold`.
+
+### RHEL, AlmaLinux, Rocky, CentOS Stream, Fedora
+
+```sh
+sudo dnf install -y git python3
+git clone https://github.com/samundra0/swanlink
+cd swanlink && ./install.sh
+```
+
+Tested on AlmaLinux 9. Setup enables EPEL (not needed on Fedora) and
+CRB/PowerTools for the build, rebuilds the strongSwan source RPM with the
+two-factor patch (about 15 minutes on 4 cores) and holds it with
+`excludepkgs=strongswan*` in `/etc/dnf/dnf.conf`. On RHEL itself, enable
+CodeReady Builder first:
+`sudo subscription-manager repos --enable codeready-builder-for-rhel-9-$(arch)-rpms`.
+
+### Arch and derivatives (without Omarchy)
+
+```sh
+sudo pacman -S --needed git python
+git clone https://github.com/samundra0/swanlink
+cd swanlink && ./install.sh
+```
+
+Arch's strongSwan lacks IKEv1, so setup rebuilds it with IKEv1 and the patch
+(a few minutes) and holds it with `IgnorePkg`; see [IKEv1 on Arch](#ikev1-on-arch).
+
+### What `install.sh` does
+
+It copies the program to `~/.local/share/ipsec-vpn/app`, puts the `swanlink`
+command in `~/.local/bin` (add that to your `PATH` if it isn't there), and
+offers to run setup (`./install.sh --no-setup` skips it; run `swanlink setup`
+later). Setup detects the distribution from `/etc/os-release`. The terminal
+shows one line per step and a file counter while compiling; package-manager
+and compiler output goes to `~/.local/state/ipsec-vpn/setup.log` and is shown
+only when a step fails. `swanlink doctor` checks the installation any time.
+
+### Updating
+
+- **Omarchy**, added with `omarchy plugin add`: `omarchy plugin update ipsec.panel`.
+  Installed from a clone: `git pull && bin/install`.
+- **Terminal app:** `cd swanlink && git pull && ./install.sh`.
+
+If the panel or `swanlink doctor` then reports the root helper or polkit
+policy as out of date, run setup again: it only refreshes those files, with
+no rebuild. Profiles and saved logins are kept.
+
 ### What setup changes
 
 | What | Where |
 |---|---|
-| strongSwan **with IKEv1 and the two-factor patch**, only if the installed one lacks them (Arch's lacks IKEv1). Built from Arch's own package in a few minutes; `base-devel` and `git` are added for the build and removed after if you didn't have them | `extras/strongswan/build`, then `pacman -U` |
-| A hold so upgrades keep that build | `IgnorePkg = strongswan` in `/etc/pacman.conf` (marked line) |
-| Split tunnels: ask the gateway which networks go through the VPN | `cisco_unity = yes` in `/etc/strongswan.d/ipsec-vpn.conf` |
+| strongSwan **with IKEv1 and the two-factor patch**, only if the installed one lacks them. Rebuilt from the distribution's own package; build tools are added for the build and removed after if you didn't have them | Arch: `extras/strongswan/build`, `pacman -U`. Debian/Ubuntu: `build-deb`, `apt-get install` of the `+ipsecvpn1` debs. RHEL family: `build-rpm`, `dnf install` of the `.ipsecvpn1` rpms |
+| A hold so upgrades keep that build | Arch: `IgnorePkg = strongswan` in `/etc/pacman.conf`. Debian/Ubuntu: `apt-mark hold`. RHEL family: `excludepkgs=strongswan*` in `/etc/dnf/dnf.conf` (each a marked line) |
+| Split tunnels: ask the gateway which networks go through the VPN | `cisco_unity = yes` in `/etc/strongswan.d/ipsec-vpn.conf` (RHEL family: `/etc/strongswan/strongswan.d/`) |
 | strongSwan service, **only if it isn't enabled** | `systemctl enable strongswan`, then `systemctl restart strongswan` |
 | Root helper (connect, disconnect, status; nothing else) | `/usr/local/libexec/ipsec-vpn/ipsec-vpn-root` |
-| polkit policy, so the password prompt reads "IPsec VPN wants to…" | `/usr/share/polkit-1/actions/io.github.samundra0.ipsecvpn.policy` |
+| polkit policy, so the password prompt reads "Swanlink wants to…" | `/usr/share/polkit-1/actions/io.github.samundra0.ipsecvpn.policy` |
 | sudoers entry: passwordless **status reads only**, so the bar can poll | `/etc/sudoers.d/ipsec-vpn` (checked with `visudo` first) |
 
 Each change is recorded in `~/.local/share/ipsec-vpn/setup.json` as soon as it
 is made, so uninstall can undo exactly those and nothing else.
 
 ## Use
+
+### In the Omarchy bar
 
 1. Click the VPN icon in the bar, then **Add profile**.
 2. Fill in the **remote gateway** and **pre-shared key**. Under
@@ -84,18 +159,62 @@ move to it with the arrows) and press **Connect**.
 Right-click the bar icon to disconnect. Keyboard: arrows move between
 profiles, Enter connects, Esc closes.
 
+### In a terminal
+
+Run `swanlink`:
+
+```
+ Swanlink
+ ● Connected  office  10.212.134.7   ↓ 1.2 MB  ↑ 310 KB
+ ──────────────────────────────────────────────────────────
+  ● Office                   vpn.example.com           connected
+    Lab                      192.0.2.10
+ ──────────────────────────────────────────────────────────
+ Enter connect/disconnect  n new  e edit  d delete  x export  i import  s status/setup  q quit
+```
+
+To add a VPN:
+
+1. Press **n** (or **i** to import a profile file someone gave you, then
+   **e** to edit it).
+2. In the form, move with **↑/↓**, press **Enter** to type into a field, and
+   **←/→** or **Space** to change a choice or switch. Fill in:
+   - **Remote gateway** and **Pre-shared key**.
+   - **Login (XAuth / EAP)**: *Prompt on login* (asked each time), *Save
+     login* (username and password stored, 0600) or *Disable* (key only).
+   - **Two-factor (one-time code)** if the VPN wants a code, and **Send the
+     code**: *Second prompt* (FortiGate with FortiToken or Google
+     Authenticator on IKEv1) or *After password* (most RADIUS/OTP servers).
+   - The **VPN settings**, **Phase 1** and **Phase 2** sections only if your
+     gateway differs from the defaults (see [Gateway notes](#gateway-notes)).
+   - **Send all traffic through the VPN**: turn it off for a split tunnel;
+     leave **Networks through the VPN** empty to take the gateway's list, or
+     list networks yourself (`10.0.0.0/8, 192.168.10.0/24`).
+3. **Ctrl-S** (or **F2**) saves; **Esc** leaves without saving.
+4. Select the profile and press **Enter** to connect. It asks for your
+   username and password (unless saved), the code from your phone, and your
+   sudo password when needed. **Enter** again disconnects.
+
+Other keys: **d** deletes, **x** exports to `~/Downloads`, **s** shows the
+installation's state and runs setup or uninstall, **q** quits.
+
+`swanlink setup`, `swanlink doctor`, `swanlink status`, `swanlink uninstall`
+and the other `ipsecctl` commands work from the shell too.
+
 ### Sharing a profile
 
 - **Export** (in a profile's editor) saves its settings to
-  `~/Downloads/<name>.ipsecvpn.json`. The file never contains the pre-shared
+  `~/Downloads/<name>.swanlink.json`. The file never contains the pre-shared
   key, username, password or one-time-code secret, so it is safe to pass
   around; hand out the key separately.
 - **Import** (the file icon next to **+**) opens a file picker. The imported
   profile gets a new name if one is taken. Open it with the gear icon and
   enter the pre-shared key (and login, if you save it) before connecting.
 
-From a terminal: `~/.config/omarchy/plugins/ipsec.panel/ipsecctl export <id>`
-and `... import <file>`.
+In the terminal app: **x** exports the selected profile and **i** imports
+(type the path; it starts in `~/Downloads/`). From a shell: `swanlink export
+<id>` and `swanlink import <file>` (on Omarchy,
+`~/.config/omarchy/plugins/ipsec.panel/ipsecctl export <id>` and `... import <file>`).
 
 ### IKEv1 on Arch
 
@@ -172,7 +291,13 @@ the gateway.
 
 ## Uninstall
 
-**Uninstall…** at the bottom of the panel opens a terminal that lists every
+**Terminal app:** `swanlink uninstall` (or **s**, then **u**, in the app).
+It lists every step and asks first; `--dry-run` only shows them. It undoes
+what setup did on that distribution (the `apt-mark` or `excludepkgs` hold,
+the rebuilt packages go back to the distribution's own, EPEL if setup added
+it) and removes the app and the `swanlink` command.
+
+**Omarchy:** **Uninstall…** at the bottom of the panel opens a terminal that lists every
 step and asks first. Or:
 
 ```sh

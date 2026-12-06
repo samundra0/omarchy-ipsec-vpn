@@ -7,7 +7,7 @@ import qs.Ui
 import QtQuick.Controls as QQC
 import QtQuick.Layouts
 
-// IPsec VPN: remote-access IPsec tunnels (strongSwan) from the Omarchy bar.
+// Swanlink: remote-access IPsec tunnels (strongSwan) from the Omarchy bar.
 // All the work happens in the ipsecctl helper beside this file, which
 // answers every command with JSON; this file only draws what it says and
 // passes clicks back to it.
@@ -336,7 +336,7 @@ Panel {
 
   function addProfile() { actionError = ""; actionInfo = ""; startEdit(blankProfile()) }
 
-  // Export writes ~/Downloads/<name>.ipsecvpn.json without the pre-shared
+  // Export writes ~/Downloads/<name>.swanlink.json without the pre-shared
   // key or the login; import asks the desktop's file chooser for a file.
   function runFile(kind, args) {
     if (fileProc.running) return

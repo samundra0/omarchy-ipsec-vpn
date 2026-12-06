@@ -1,0 +1,68 @@
+#!/bin/sh
+# Rebuild the strongswan source RPM (EPEL on RHEL/Alma/Rocky/CentOS Stream,
+# or Fedora's) with the two-factor XAuth patch. These builds already have
+# IKEv1 and xauth-generic; only the patch is missing.
+#
+# The spec gets "Patch900: xauth-generic-otp.patch" (applied by its
+# %autosetup -p1) and a ".ipsecvpn1" release suffix, so dnf sees ours as
+# newer. Build dependencies that were not installed are removed again.
+#
+# The compiler output goes to <workdir>/build.log; the terminal shows the
+# stages and a file count. VERBOSE=1 shows everything.
+#
+# Usage: extras/strongswan/build-rpm <workdir>
+# Then:  the .rpms in <workdir>/out (ipsecctl setup installs and holds them)
+set -eu
+HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+WORK="${1:?usage: build-rpm <workdir>}"
+LOG="$WORK/build.log"
+VERBOSE="${VERBOSE:-}"
+SUFFIX=.ipsecvpn1
+SUDO=sudo; [ "$(id -u)" -eq 0 ] && SUDO=
+TOP="$WORK/rpmbuild"
+
+. "$HERE/build-common.sh"
+
+rm -rf "$TOP" "$WORK/out" "$WORK"/*.src.rpm
+mkdir -p "$TOP" "$WORK/out"
+: >"$LOG"
+start=$(date +%s)
+
+# Source and -devel repos that are present but off by default: EPEL's
+# sources, and CRB/PowerTools for some build dependencies.
+repos=$(dnf -q repolist --all 2>/dev/null | awk 'NR > 1 {print $1}')
+extra=
+for r in epel-source crb powertools; do
+  printf '%s\n' "$repos" | grep -qx "$r" && extra="$extra --enablerepo=$r"
+done
+
+# The source of the strongswan that is installed (or would be).
+NVR=$(rpm -q --qf '%{NAME}-%{VERSION}-%{RELEASE}' strongswan 2>/dev/null) || NVR=strongswan
+step "Downloading $NVR source" \
+  dnf -q download --source $extra --destdir "$WORK" "$NVR"
+step "Unpacking" rpm -i --define "_topdir $TOP" "$WORK"/*.src.rpm
+SPEC="$TOP/SPECS/strongswan.spec"
+cp "$HERE/xauth-generic-otp.patch" "$TOP/SOURCES/"
+step "Applying the two-factor patch" sh -c '
+  sed -i -e "0,/^Patch[0-9]*:/s//Patch900:       xauth-generic-otp.patch\n&/" \
+         -e "s/^\(Release:[[:space:]]*.*\)$/\1$2/" "$1" &&
+  grep -q "^Patch900:" "$1" && grep -q "%autosetup.*-p1" "$1"' sh "$SPEC" "$SUFFIX"
+
+before="$WORK/pkgs-before"
+rpm -qa --qf '%{NAME}\n' | sort -u >"$before"
+cleanup() {
+  added=$(rpm -qa --qf '%{NAME}\n' | sort -u | comm -13 "$before" -)
+  [ -n "$added" ] || return 0
+  echo "  Removing build dependencies"
+  # shellcheck disable=SC2086
+  $SUDO dnf -y -q remove $added >>"$LOG" 2>&1 || true
+}
+trap cleanup EXIT
+step "Installing build dependencies (removed again after)" \
+  $SUDO dnf -y $extra builddep "$SPEC"
+
+echo "  Compiling (a few minutes)"
+run_counted rpmbuild -bb --nocheck --without check \
+  --define "_topdir $TOP" --define "_smp_mflags -j$(nproc)" "$SPEC" || fail
+find "$TOP/RPMS" -name "*$SUFFIX*.rpm" ! -name '*debug*' -exec cp {} "$WORK/out/" \;
+finish "$(ls "$WORK/out" | wc -l) packages in $WORK/out"

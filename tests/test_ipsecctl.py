@@ -11,6 +11,7 @@ import io
 import json
 import contextlib
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -344,9 +345,13 @@ class SetupAndUninstall(unittest.TestCase):
         cmd = self.ctl.setup_steps(False, False, "alice", "/home/alice",
                                    missing_tools=["base-devel", "git"])[0][2]
         self.assertTrue(cmd.startswith(
-            "sudo pacman -S --needed --asdeps --noconfirm base-devel git && ("))
+            "{ sudo pacman -S --needed --asdeps --noconfirm base-devel git; } >>"))
+        self.assertIn(" 2>&1 && (", cmd)
         # Removed even when the build fails, and the build's status is kept.
-        self.assertIn("; rc=$?; sudo pacman -Rns --noconfirm base-devel git; [ $rc -eq 0 ]", cmd)
+        self.assertIn("; rc=$?; { sudo pacman -Rns --noconfirm base-devel git; } >>", cmd)
+        self.assertTrue(cmd.endswith(" 2>&1; [ $rc -eq 0 ]"))
+        # The rebuilt package is installed only after a build that worked.
+        self.assertIn("Installing the rebuilt packages' && ( sudo pacman -U", cmd)
         plain = self.ctl.setup_steps(False, False, "alice", "/home/alice")[0][2]
         self.assertNotIn("base-devel", plain)
 
@@ -369,11 +374,11 @@ class SetupAndUninstall(unittest.TestCase):
         text = [d + " :: " + (c or "") for d, c in steps]
         joined = "\n".join(text)
         self.assertIn("rm -f /etc/strongswan.d/ipsec-vpn.conf", joined)
-        self.assertIn("Release the strongswan hold", joined)
-        self.assertIn("Reinstall Arch's strongswan (setup replaced 6.1.0-3", joined)
+        self.assertIn("Release the strongSwan hold", joined)
+        self.assertIn("Reinstall Arch's strongSwan (setup replaced 6.1.0-3", joined)
         # The hold goes before the reinstall, or pacman would skip it.
         idx = lambda needle: next(i for i, t in enumerate(text) if needle in t)
-        self.assertLess(idx("Release the strongswan hold"), idx("Reinstall Arch's"))
+        self.assertLess(idx("Release the strongSwan hold"), idx("Reinstall Arch's"))
 
     def test_uninstall_of_a_built_fresh_install_removes_instead(self):
         steps = self.plan({"packages": ["strongswan"], "strongswanBuild": True,
@@ -716,7 +721,7 @@ class ExportImport(unittest.TestCase):
         with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit):
             self.ctl.cmd_export(["corp", "--dir", out])
         path = json.loads(buf.getvalue())["path"]
-        self.assertEqual(os.path.basename(path), "Corp.ipsecvpn.json")
+        self.assertEqual(os.path.basename(path), "Corp.swanlink.json")
         with open(path) as f:
             self.assertNotIn("secret-psk", f.read())
         buf = io.StringIO()
@@ -796,6 +801,111 @@ class ExplainFailure(unittest.TestCase):
             strings = json.load(f)
         for reason, text in self.ctl.FAILURE_MESSAGES.items():
             self.assertEqual(strings.get("errors." + reason), text)
+
+
+class Distros(unittest.TestCase):
+    """Detection and the per-family setup/uninstall plans (pure)."""
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.ctl = load_ctl(os.path.join(cls.tmp.name, "c"), os.path.join(cls.tmp.name, "s"))
+        cls.deb = cls.ctl.Distro("debian")
+        cls.rhel = cls.ctl.Distro("rhel")
+
+    def family(self, text):
+        return self.ctl.family_of(self.ctl.parse_os_release(text))
+
+    def test_detection_follows_id_like(self):
+        self.assertEqual(self.family('ID=ubuntu\nID_LIKE=debian'), "debian")
+        self.assertEqual(self.family('ID=linuxmint\nID_LIKE="ubuntu debian"'), "debian")
+        self.assertEqual(self.family('ID="rocky"\nID_LIKE="rhel centos fedora"'), "rhel")
+        self.assertEqual(self.family('ID="centos"\nID_LIKE="rhel fedora"'), "rhel")
+        self.assertEqual(self.family('ID=endeavouros\nID_LIKE=arch'), "arch")
+        self.assertIsNone(self.family('ID=opensuse-tumbleweed\nID_LIKE="opensuse suse"'))
+
+    def test_paths_per_family(self):
+        self.assertEqual(self.rhel.conf_glob, "/etc/strongswan/swanctl/conf.d/ipsec-vpn-*.conf")
+        self.assertEqual(self.rhel.unity_dropin, "/etc/strongswan/strongswan.d/ipsec-vpn.conf")
+        self.assertEqual(self.deb.conf_glob, "/etc/swanctl/conf.d/ipsec-vpn-*.conf")
+
+    def steps(self, dist, installed, features=None, tools=()):
+        return self.ctl.setup_steps(installed, False, "alice", "/home/alice",
+                                    features=features, missing_tools=tools, dist=dist)
+
+    def test_debian_fresh_installs_then_rebuilds_with_the_patch(self):
+        steps = self.steps(self.deb, False, tools=["dpkg-dev"])
+        keys = [k for k, _, _ in steps]
+        self.assertEqual(keys[:5], ["package", "build", "hold", "unity", "service"])
+        cmds = dict((k, c) for k, _, c in steps)
+        self.assertIn("apt-get install -y --no-install-recommends charon-systemd", cmds["package"])
+        self.assertIn("build-deb", cmds["build"])
+        self.assertIn("apt-get install -y --allow-downgrades", cmds["build"])
+        self.assertIn("apt-get install -y --no-install-recommends dpkg-dev", cmds["build"])
+        self.assertIn("apt-get purge -y dpkg-dev", cmds["build"])
+        self.assertIn("apt-mark hold", cmds["hold"])
+
+    def test_a_failed_build_installs_nothing(self):
+        # The install of the rebuilt packages runs only after the build
+        # worked, and fails by itself when it finds none (apt-get install
+        # with no packages would otherwise "succeed").
+        for dist in (self.deb, self.rhel):
+            cmd = dict((k, c) for k, _, c in self.steps(dist, True, {"ikev1": True}))["build"]
+            self.assertIn("/strongswan-build && echo", cmd)
+            self.assertIn("[ $# -gt 0 ] || { echo 'no rebuilt packages found'; exit 1; }", cmd)
+            r = subprocess.run(["sh", "-c", dist.install_built_cmd("/nonexistent")],
+                               capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("no rebuilt packages found", r.stdout)
+
+    def test_debian_with_stock_strongswan_only_needs_the_patch(self):
+        feat = {"ikev1": True, "otp": False, "unity": True, "hold": False}
+        keys = [k for k, _, _ in self.steps(self.deb, True, feat)]
+        self.assertEqual(keys[:2], ["build", "hold"])
+        self.assertNotIn("package", keys)
+
+    def test_rhel_fresh_enables_epel_and_rebuilds(self):
+        cmds = dict((k, c) for k, _, c in self.steps(self.rhel, False))
+        self.assertIn("epel-release", cmds["package"])
+        self.assertIn("build-rpm", cmds["build"])
+        self.assertIn("excludepkgs=strongswan*", cmds["hold"])
+        self.assertIn("/etc/strongswan/strongswan.d/ipsec-vpn.conf", cmds["unity"])
+        fedora = self.ctl.Distro("rhel", {"ID": "fedora"})
+        self.assertNotIn("epel", dict((k, c) for k, _, c in self.steps(fedora, False))["package"])
+
+    def test_rhel_hold_is_skipped_when_dnf_conf_has_excludes(self):
+        keys = [k for k, _, _ in self.ctl.setup_steps(
+            False, False, "alice", "/home/alice", dist=self.rhel, can_hold=False)]
+        self.assertNotIn("hold", keys)
+
+    def plan(self, dist, record):
+        present = {"helper": True, "system": True, "config": True, "state": True, "data": True}
+        steps = self.ctl.uninstall_plan(record, {}, present,
+                                        lambda pkg, removing: ([], []), dist=dist)
+        return "\n".join(f"{d} :: {c or ''}" for d, c in steps)
+
+    def test_debian_uninstall_restores_the_archive_build(self):
+        text = self.plan(self.deb, {"strongswanBuild": True, "replaced": "5.9.13-2",
+                                    "hold": True, "unity": True, "files": True})
+        self.assertIn("apt-mark unhold", text)
+        self.assertIn("apt-cache madison", text)
+        self.assertIn("--allow-downgrades", text)
+        self.assertLess(text.index("apt-mark unhold"), text.index("apt-cache madison"))
+
+    def test_debian_uninstall_removes_what_setup_installed(self):
+        text = self.plan(self.deb, {"packages": list(self.deb.packages), "strongswanBuild": True,
+                                    "hold": True, "serviceEnabled": True, "files": True})
+        self.assertIn("apt-get purge -y charon-systemd strongswan-swanctl libcharon-extauth-plugins", text)
+        self.assertNotIn("madison", text)
+
+    def test_rhel_uninstall_releases_the_exclude_and_syncs_back(self):
+        text = self.plan(self.rhel, {"strongswanBuild": True, "replaced": "6.0.6-1.el9",
+                                     "hold": True, "files": True})
+        self.assertIn("excludepkgs=strongswan", text)
+        self.assertIn("dnf -y distro-sync 'strongswan*'", text)
+        # Without the helper, our configs go from RHEL's swanctl tree.
+        steps = self.ctl.uninstall_plan({"files": True}, {}, {"helper": False},
+                                        lambda pkg, removing: None, dist=self.rhel)
+        self.assertIn("rm -f /etc/strongswan/swanctl/conf.d/ipsec-vpn-*.conf", steps[0][1])
 
 
 class SaveFlow(unittest.TestCase):

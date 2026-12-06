@@ -1,5 +1,5 @@
 #!/bin/sh
-# ipsec-vpn-root: root helper for the IPsec VPN Omarchy plugin (pkexec/polkit).
+# ipsec-vpn-root: root helper for Swanlink (pkexec/polkit).
 #
 # Invoked as: ipsec-vpn-root <home> <sub> [child]
 #   <home>   the invoking user's home directory (pkexec strips the environment,
@@ -39,10 +39,15 @@ if [ -n "$CHILD" ] && ! printf '%s' "$CHILD" | grep -Eq "$CHILD_RE"; then
   exit 64
 fi
 
-# The stock /etc/swanctl/swanctl.conf does `include conf.d/*.conf`: it reads
-# the top level of conf.d only, never a subdirectory. So our configs are
-# flat files there, prefixed so `deploy` never touches anyone else's.
-CONF_DIR=/etc/swanctl/conf.d
+# The stock swanctl.conf does `include conf.d/*.conf`: it reads the top
+# level of conf.d only, never a subdirectory. So our configs are flat files
+# there, prefixed so `deploy` never touches anyone else's. Fedora and EPEL
+# keep swanctl's tree under /etc/strongswan; Arch and Debian in /etc.
+if [ -d /etc/strongswan/swanctl ]; then
+  CONF_DIR=/etc/strongswan/swanctl/conf.d
+else
+  CONF_DIR=/etc/swanctl/conf.d
+fi
 CONF_PREFIX=ipsec-vpn-
 STAGING="$HOME_DIR/.config/ipsec-vpn/swanctl.d"
 

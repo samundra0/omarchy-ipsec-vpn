@@ -1,0 +1,671 @@
+#!/usr/bin/env python3
+"""swanlink: a terminal UI for Swanlink profiles (strongSwan).
+
+The same profiles, connect logic and setup as the Omarchy bar panel, for
+any terminal on Arch, Debian/Ubuntu or the RHEL family. It is a front end
+over `ipsecctl`, which prints one JSON object per command; root actions go
+through the root helper with sudo (IPSEC_VPN_ROOT=sudo), and the TUI asks
+for the sudo password itself, outside the curses screen, when it is needed.
+
+Keys: arrows move, Enter connects or disconnects, n new, e edit, d delete,
+x export, i import, s status and setup, q quit.
+"""
+
+import curses
+import json
+import locale
+import os
+import subprocess
+import sys
+import termios
+import threading
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+CTL = next((p for p in (os.path.join(HERE, "..", "ipsecctl"), os.path.join(HERE, "ipsecctl"))
+            if os.path.exists(p)), None)
+ENV = dict(os.environ, IPSEC_VPN_ROOT="sudo")
+STATUS_EVERY = 3.0
+
+
+def ctl(*args, stdin=None, timeout=150):
+    """Run an ipsecctl command; its JSON result (or an error object)."""
+    try:
+        r = subprocess.run([sys.executable, CTL] + list(args), input=stdin, env=ENV,
+                           capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "timed out"}
+    out = (r.stdout or "").strip()
+    try:
+        result = json.loads(out)
+        if isinstance(result, dict):
+            return result
+    except ValueError:
+        pass
+    return {"ok": False, "error": (r.stderr or out or "no output").strip()[-300:]}
+
+
+def sudo_ready():
+    return subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
+
+
+def no_flow_control():
+    """Ctrl-S saves in the editor; with flow control on, the terminal would
+    take it as XOFF and freeze the screen instead."""
+    try:
+        attrs = termios.tcgetattr(sys.stdin.fileno())
+        attrs[0] &= ~(termios.IXON | termios.IXOFF)
+        termios.tcsetattr(sys.stdin.fileno(), termios.TCSANOW, attrs)
+    except (termios.error, ValueError, OSError):
+        pass
+
+
+def human_bytes(n):
+    if n is None:
+        return ""
+    n = float(n)
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+# ------------------------------------------------------------- profile form
+
+# (key, label, kind, extra). Kinds: text, secret, int, bool, list (comma
+# separated), choice (extra = [(value, label)]). `when` hides fields that
+# do not apply, as the panel does.
+FIELDS = [
+    ("", "Connection", "heading", None),
+    ("name", "Connection name", "text", None),
+    ("gateway", "Remote gateway (host or IP)", "text", None),
+    ("psk", "Pre-shared key", "secret", None),
+    ("xauth", "Login (XAuth / EAP)", "choice",
+     [("prompt", "Prompt on login"), ("save", "Save login"), ("disable", "Disable")]),
+    ("user", "Username", "text", None),
+    ("pass", "Password", "secret", None),
+    ("mfa", "Two-factor (one-time code)", "bool", None),
+    ("otpMode", "Send the code", "choice",
+     [("round", "Second prompt"), ("append", "After password")]),
+    ("token", "Static code (added to the password)", "secret", None),
+    ("", "VPN settings", "heading", None),
+    ("ike", "IKE version", "choice", [(1, "IKEv1"), (2, "IKEv2")]),
+    ("aggressive", "Aggressive mode", "bool", None),
+    ("localId", "Local ID (peer ID)", "text", None),
+    ("", "Phase 1", "heading", None),
+    ("phase1", "IKE proposals", "list", None),
+    ("dh", "DH groups", "list", None),
+    ("rekeyIke", "Key life (seconds)", "int", None),
+    ("dpdDelay", "Dead peer detection (seconds)", "int", None),
+    ("natT", "NAT traversal", "bool", None),
+    ("modeCfg", "Mode config (gateway address)", "bool", None),
+    ("", "Phase 2", "heading", None),
+    ("esp", "ESP proposals", "list", None),
+    ("pfs", "Perfect forward secrecy", "bool", None),
+    ("pfsDh", "PFS DH group", "text", None),
+    ("rekeyEsp", "Key life (seconds)", "int", None),
+    ("fullTunnel", "Send all traffic through the VPN", "bool", None),
+    ("remoteNets", "Networks through the VPN", "list", None),
+    ("dnsServer", "DNS server (optional)", "text", None),
+]
+
+
+# Shown under the form for the selected field.
+HINTS = {
+    "gateway": "The VPN server's name or address, as in FortiClient's Remote Gateway.",
+    "xauth": "Prompt asks for the username and password at each connect; Save keeps them.",
+    "mfa": "Asks for a one-time code (FortiToken, Google Authenticator...) at each connect.",
+    "otpMode": "Second prompt: FortiGate asks for the code after the password. "
+               "After password: password+code in one field.",
+    "token": "A fixed code some gateways want after the password. Usually empty.",
+    "localId": "Only if the gateway's tunnel has a peer ID (then usually aggressive mode).",
+    "phase1": "Comma separated, encryption-integrity: aes256-sha256, aes128-sha1, ...",
+    "dh": "Comma separated: modp2048 (14), modp1536 (5), modp1024 (2), ecp256 (19) ...",
+    "dpdDelay": "Seconds between liveness checks; 0 turns dead peer detection off.",
+    "esp": "Comma separated, as Phase 1: aes256-sha256, aes128-sha256, ...",
+    "pfsDh": "Empty uses the first Phase 1 DH group.",
+    "remoteNets": "Comma separated CIDRs, e.g. 10.0.0.0/8, 192.168.10.0/24.",
+    "fullTunnel": "Off: only the gateway's networks (or the list below) use the VPN.",
+}
+
+
+def field_visible(key, p):
+    login = p.get("xauth") != "disable"
+    if key == "user":
+        return login
+    if key == "pass":
+        return p.get("xauth") == "save"
+    if key == "mfa":
+        return login
+    if key == "otpMode":
+        return login and p.get("mfa") and int(p.get("ike") or 1) == 1
+    if key == "token":
+        return login and not p.get("mfa")
+    if key == "aggressive":
+        return int(p.get("ike") or 1) == 1
+    if key == "pfsDh":
+        return bool(p.get("pfs"))
+    if key == "remoteNets":
+        return not p.get("fullTunnel")
+    return True
+
+
+def shown_value(kind, value, extra, reveal=False):
+    if kind == "secret":
+        return ("•" * min(len(str(value or "")), 24)) if not reveal else str(value or "")
+    if kind == "bool":
+        return "[x]" if value else "[ ]"
+    if kind == "choice":
+        return "  ".join(("‹" + lbl + "›") if v == value else lbl for v, lbl in extra)
+    if kind == "list":
+        return ", ".join(value or [])
+    return "" if value is None else str(value)
+
+
+# ------------------------------------------------------------------- the UI
+
+class App:
+    def __init__(self, scr):
+        self.scr = scr
+        self.profiles = []
+        self.active = ""
+        self.sel = 0
+        self.status = {}
+        self.doctor = None
+        self.message = ("", "")      # (text, "info" | "error")
+        self.busy = ""                # what a background action is doing
+        self.lock = threading.Lock()
+        self.last_status = 0.0
+        self.quit = False
+        curses.curs_set(0)
+        scr.keypad(True)
+        scr.timeout(250)
+        no_flow_control()
+        try:
+            curses.start_color()
+            curses.use_default_colors()
+            curses.init_pair(1, curses.COLOR_GREEN, -1)
+            curses.init_pair(2, curses.COLOR_RED, -1)
+            curses.init_pair(3, curses.COLOR_YELLOW, -1)
+            curses.init_pair(4, curses.COLOR_CYAN, -1)
+        except curses.error:
+            pass
+
+    # -- data --
+
+    def load(self):
+        r = ctl("profiles")
+        if r.get("ok"):
+            self.profiles = r.get("profiles", [])
+            self.active = r.get("active", "")
+            self.sel = max(0, min(self.sel, len(self.profiles) - 1))
+        self.doctor = ctl("doctor")
+
+    def poll_status(self):
+        def work():
+            r = ctl("status", timeout=20)
+            with self.lock:
+                self.status = r if r.get("ok") else {}
+        threading.Thread(target=work, daemon=True).start()
+        self.last_status = time.time()
+
+    def info(self, text):
+        self.message = (text, "info")
+
+    def error(self, text):
+        self.message = (text, "error")
+
+    def failure_text(self, r):
+        return str(r.get("detail") or r.get("error") or "failed").split(" | ")[0][:300]
+
+    # -- leaving curses for sudo prompts and setup --
+
+    def outside(self, fn):
+        curses.def_prog_mode()
+        curses.endwin()
+        try:
+            return fn()
+        finally:
+            curses.reset_prog_mode()
+            self.scr.clear()
+            self.scr.refresh()
+
+    def ensure_sudo(self):
+        if sudo_ready():
+            return True
+        def ask():
+            print("\nSwanlink needs administrator rights for this.")
+            return subprocess.call(["sudo", "-v", "-p", "[sudo] password for %u: "])
+        self.outside(ask)
+        return sudo_ready()
+
+    # -- drawing --
+
+    def put(self, y, x, text, attr=0):
+        h, w = self.scr.getmaxyx()
+        if 0 <= y < h and x < w:
+            try:
+                self.scr.addnstr(y, x, text, max(0, w - x - 1), attr)
+            except curses.error:
+                pass
+
+    def draw_main(self):
+        s = self.scr
+        s.erase()
+        h, w = s.getmaxyx()
+        st = self.status
+        self.put(0, 1, "Swanlink", curses.A_BOLD)
+        if st.get("connected"):
+            line = f"● Connected  {st.get('activeProfile', '')}  {st.get('clientIp', '')}"
+            sent, recv = human_bytes(st.get("bytesSent")), human_bytes(st.get("bytesRecv"))
+            if sent or recv:
+                line += f"   ↓ {recv}  ↑ {sent}"
+            self.put(1, 1, line, curses.color_pair(1) | curses.A_BOLD)
+        elif self.busy:
+            self.put(1, 1, f"◌ {self.busy}", curses.color_pair(3))
+        elif st.get("ikeState") in ("CONNECTING",):
+            self.put(1, 1, "◌ Connecting", curses.color_pair(3))
+        else:
+            self.put(1, 1, "○ Disconnected", curses.A_DIM)
+        if self.doctor and not self.doctor.get("ok"):
+            self.put(2, 1, "Setup needed: press s", curses.color_pair(3) | curses.A_BOLD)
+        self.put(3, 1, "─" * (w - 3), curses.A_DIM)
+        top = 4
+        if not self.profiles:
+            self.put(top, 3, "No profiles yet. Press n to add one, or i to import.")
+        for i, p in enumerate(self.profiles):
+            y = top + i
+            if y >= h - 4:
+                break
+            mark = "●" if p.get("id") == self.active else " "
+            name = str(p.get("name") or p.get("id"))
+            gw = str(p.get("gateway") or "")
+            attr = curses.A_REVERSE if i == self.sel else 0
+            row = f" {mark} {name:<24.24} {gw:<30.30}"
+            if st.get("connected") and st.get("activeProfile") == p.get("id"):
+                row += "  connected"
+            self.put(y, 1, row.ljust(w - 3), attr)
+        self.put(h - 3, 1, "─" * (w - 3), curses.A_DIM)
+        self.put(h - 2, 1, "Enter connect/disconnect  n new  e edit  d delete  "
+                           "x export  i import  s status/setup  q quit", curses.A_DIM)
+        text, kind = self.message
+        if text:
+            attr = curses.color_pair(2) if kind == "error" else curses.color_pair(4)
+            self.put(h - 1, 1, text, attr)
+        s.refresh()
+
+    # -- keys --
+
+    def key(self, wide=False, block=False):
+        """The next key; a lone Esc is 27 (or "\x1b"), and an escape
+        sequence curses does not know (a key the terminfo entry lacks) is
+        swallowed as None rather than read as Esc plus letters."""
+        s = self.scr
+        ch = s.get_wch() if wide else s.getch()
+        if ch not in (27, "\x1b"):
+            return ch
+        s.nodelay(True)
+        try:
+            rest = s.getch()
+            if rest == -1:
+                return ch
+            while s.getch() != -1:
+                pass
+            return None
+        finally:
+            s.nodelay(False)
+            s.timeout(-1 if block else 250)
+
+    # -- small dialogs (drawn over the bottom rows) --
+
+    def prompt(self, label, initial="", secret=False):
+        """One line of input; None when cancelled (Esc)."""
+        s = self.scr
+        h, w = s.getmaxyx()
+        buf = list(str(initial))
+        pos = len(buf)
+        curses.curs_set(1)
+        s.timeout(-1)
+        try:
+            while True:
+                s.move(h - 1, 0)
+                s.clrtoeol()
+                shown = ("•" * len(buf)) if secret else "".join(buf)
+                room = max(10, w - len(label) - 4)
+                start = max(0, pos - room + 1)
+                self.put(h - 1, 1, label + " ", curses.A_BOLD)
+                self.put(h - 1, len(label) + 2, shown[start:start + room])
+                s.move(h - 1, min(w - 1, len(label) + 2 + pos - start))
+                s.refresh()
+                ch = self.key(wide=True, block=True)
+                if ch is None:
+                    continue
+                if ch in ("\n", "\r", curses.KEY_ENTER):
+                    return "".join(buf)
+                if ch == "\x1b":
+                    return None
+                if ch in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+                    if pos:
+                        del buf[pos - 1]
+                        pos -= 1
+                elif ch == curses.KEY_DC:
+                    if pos < len(buf):
+                        del buf[pos]
+                elif ch == curses.KEY_LEFT:
+                    pos = max(0, pos - 1)
+                elif ch == curses.KEY_RIGHT:
+                    pos = min(len(buf), pos + 1)
+                elif ch in (curses.KEY_HOME, "\x01"):
+                    pos = 0
+                elif ch in (curses.KEY_END, "\x05"):
+                    pos = len(buf)
+                elif ch == "\x15":           # Ctrl-U clears
+                    buf, pos = [], 0
+                elif isinstance(ch, str) and ch.isprintable():
+                    buf.insert(pos, ch)
+                    pos += 1
+        finally:
+            curses.curs_set(0)
+            s.timeout(250)
+
+    def confirm(self, question):
+        h, _ = self.scr.getmaxyx()
+        self.scr.move(h - 1, 0)
+        self.scr.clrtoeol()
+        self.put(h - 1, 1, question + " [y/N] ", curses.color_pair(3) | curses.A_BOLD)
+        self.scr.timeout(-1)
+        try:
+            return self.scr.getch() in (ord("y"), ord("Y"))
+        finally:
+            self.scr.timeout(250)
+
+    # -- actions --
+
+    def current(self):
+        return self.profiles[self.sel] if 0 <= self.sel < len(self.profiles) else None
+
+    def run_background(self, label, args, done):
+        self.busy = label
+        def work():
+            r = ctl(*args)
+            with self.lock:
+                self.busy = ""
+                done(r)
+                self.last_status = 0
+        threading.Thread(target=work, daemon=True).start()
+
+    def connect(self):
+        p = self.current()
+        if not p or self.busy:
+            return
+        st = self.status
+        if st.get("connected") and st.get("activeProfile") == p.get("id"):
+            return self.disconnect()
+        if not p.get("psk"):
+            self.error("This profile has no pre-shared key. Press e to add it.")
+            return
+        args = ["connect", str(p["id"])]
+        if p.get("xauth") != "disable":
+            need = not str(p.get("user") or "").strip() or not p.get("pass")
+            if need:
+                user = self.prompt("Username:", p.get("user") or "")
+                if user is None:
+                    return
+                pw = self.prompt("Password:", secret=True)
+                if pw is None:
+                    return
+                args += ["--user", user, "--pass", pw]
+            if p.get("mfa"):
+                code = self.prompt("One-time code:")
+                if code is None:
+                    return
+                args += ["--token", code.strip()]
+        if not self.ensure_sudo():
+            self.error("No administrator rights; not connected.")
+            return
+        name = p.get("name") or p["id"]
+        self.info("")
+        def done(r):
+            if r.get("ok"):
+                self.info(f"Connected to {name}.")
+            else:
+                self.error(self.failure_text(r))
+        self.run_background(f"Connecting to {name}…", args, done)
+
+    def disconnect(self):
+        if not self.ensure_sudo():
+            return
+        def done(r):
+            self.info("Disconnected." if r.get("ok") else "")
+            if not r.get("ok"):
+                self.error(self.failure_text(r))
+        self.run_background("Disconnecting…", ["disconnect"], done)
+
+    def delete(self):
+        p = self.current()
+        if p and self.confirm(f"Delete profile {p.get('name') or p['id']}?"):
+            r = ctl("delete", str(p["id"]))
+            self.info("Deleted.") if r.get("ok") else self.error(self.failure_text(r))
+            self.load()
+
+    def export(self):
+        p = self.current()
+        if not p:
+            return
+        r = ctl("export", str(p["id"]))
+        if r.get("ok"):
+            self.info(f"Saved {r.get('path')} (without the key and login).")
+        else:
+            self.error(self.failure_text(r))
+
+    def import_(self):
+        path = self.prompt("Import file:", os.path.join(os.path.expanduser("~"), "Downloads") + "/")
+        if not path:
+            return
+        r = ctl("import", os.path.expanduser(path.strip()))
+        if r.get("ok"):
+            names = ", ".join(str(x.get("name")) for x in r.get("imported", []))
+            self.info(f"Imported {names}. Press e to add the pre-shared key.")
+            self.load()
+        else:
+            self.error(self.failure_text(r))
+
+    def run_in_terminal(self, *args):
+        def run():
+            print()
+            rc = subprocess.call([sys.executable, CTL] + list(args), env=ENV)
+            input("\nPress Enter to go back. ")
+            return rc
+        return self.outside(run)
+
+    # -- status and setup screen --
+
+    def status_screen(self):
+        while True:
+            self.doctor = ctl("doctor")
+            d = self.doctor
+            s = self.scr
+            s.erase()
+            h, w = s.getmaxyx()
+            self.put(0, 1, "Status and setup", curses.A_BOLD)
+            y = 2
+            for c in d.get("checks", []):
+                if c["ok"]:
+                    mark, attr = "✓", curses.color_pair(1)
+                elif c.get("optional"):
+                    mark, attr = "–", curses.color_pair(3)
+                else:
+                    mark, attr = "✗", curses.color_pair(2)
+                self.put(y, 2, mark, attr | curses.A_BOLD)
+                self.put(y, 4, c["label"])
+                if c.get("detail"):
+                    self.put(y + 1, 6, c["detail"], curses.A_DIM)
+                    y += 1
+                y += 1
+            self.put(y + 1, 2, "Everything is in place." if d.get("ok")
+                     else "Setup installs and configures what is missing.",
+                     curses.color_pair(1) if d.get("ok") else curses.color_pair(3))
+            self.put(h - 2, 1, "s run setup   u uninstall   Esc back", curses.A_DIM)
+            s.refresh()
+            s.timeout(-1)
+            ch = self.key(block=True)
+            s.timeout(250)
+            if ch == ord("s"):
+                self.run_in_terminal("setup")
+            elif ch == ord("u"):
+                self.run_in_terminal("uninstall")
+                if not os.path.exists(CTL):     # the app itself was removed
+                    self.quit = True
+                    return
+            elif ch in (27, ord("q"), curses.KEY_LEFT):
+                self.load()
+                return
+
+    # -- profile editor --
+
+    def edit(self, profile):
+        p = json.loads(json.dumps(profile))     # a copy to edit
+        new = not p.get("id")
+        sel = 1
+        s = self.scr
+        msg = ""
+        while True:
+            rows = [f for f in FIELDS if f[2] == "heading" or field_visible(f[0], p)]
+            sel = max(0, min(sel, len(rows) - 1))
+            if rows[sel][2] == "heading":
+                sel = min(sel + 1, len(rows) - 1)
+            s.erase()
+            h, w = s.getmaxyx()
+            self.put(0, 1, "New profile" if new else f"Edit {p.get('name') or p.get('id')}",
+                     curses.A_BOLD)
+            body = h - 5
+            first = max(0, sel - body + 2)
+            for i, (key, label, kind, extra) in enumerate(rows[first:first + body]):
+                y = 2 + i
+                idx = first + i
+                if kind == "heading":
+                    self.put(y, 1, label, curses.color_pair(4) | curses.A_BOLD)
+                    continue
+                attr = curses.A_REVERSE if idx == sel else 0
+                self.put(y, 3, f"{label:<36.36}", attr)
+                self.put(y, 41, shown_value(kind, p.get(key), extra))
+            hint = HINTS.get(rows[sel][0], "")
+            if hint:
+                self.put(h - 3, 1, hint, curses.color_pair(4))
+            self.put(h - 2, 1, "↑↓ move  Enter/Space change  ←→ choose  "
+                               "F2 or Ctrl-S save  Esc cancel", curses.A_DIM)
+            if msg:
+                self.put(h - 1, 1, msg, curses.color_pair(2))
+            s.refresh()
+            s.timeout(-1)
+            ch = self.key(block=True)
+            s.timeout(250)
+            key, label, kind, extra = rows[sel]
+            if ch is None:
+                continue
+            if ch in (curses.KEY_UP, ord("k")):
+                sel -= 1
+                while sel > 0 and rows[sel][2] == "heading":
+                    sel -= 1
+            elif ch in (curses.KEY_DOWN, ord("j"), 9):
+                sel += 1
+            elif ch == 27:
+                return
+            elif ch in (curses.KEY_F2, 19):     # F2, Ctrl-S
+                r = ctl("save", "--json", json.dumps(p))
+                if r.get("ok"):
+                    self.info(f"Saved {r['profile'].get('name') or r['id']}.")
+                    self.load()
+                    ids = [x.get("id") for x in self.profiles]
+                    self.sel = ids.index(r["id"]) if r["id"] in ids else self.sel
+                    return
+                msg = self.failure_text(r)
+            elif kind == "bool" and ch in (10, 13, 32, curses.KEY_ENTER):
+                p[key] = not p.get(key)
+            elif kind == "choice" and ch in (10, 13, 32, curses.KEY_ENTER, curses.KEY_RIGHT,
+                                             curses.KEY_LEFT):
+                values = [v for v, _ in extra]
+                i = values.index(p.get(key)) if p.get(key) in values else 0
+                step = -1 if ch == curses.KEY_LEFT else 1
+                p[key] = values[(i + step) % len(values)]
+            elif kind in ("text", "secret", "int", "list") and ch in (10, 13, curses.KEY_ENTER):
+                cur = shown_value("list", p.get(key), None) if kind == "list" else \
+                    ("" if p.get(key) is None else str(p.get(key)))
+                val = self.prompt(label + ":", cur, secret=(kind == "secret"))
+                if val is None:
+                    continue
+                if kind == "list":
+                    p[key] = [x.strip() for x in val.replace(";", ",").split(",") if x.strip()]
+                elif kind == "int":
+                    p[key] = val.strip()          # ipsecctl validates it
+                else:
+                    p[key] = val if kind == "secret" else val.strip()
+                msg = ""
+
+    def blank_profile(self):
+        r = ctl("defaults")
+        if r.get("ok") and isinstance(r.get("profile"), dict):
+            return r["profile"]
+        return {"name": "", "gateway": "", "psk": "", "xauth": "prompt", "mfa": False,
+                "otpMode": "round", "ike": 1, "aggressive": False, "localId": "",
+                "phase1": ["aes256-sha256", "aes128-sha256"], "dh": ["modp2048"],
+                "rekeyIke": 86400, "dpdDelay": 30, "natT": True, "modeCfg": True,
+                "esp": ["aes256-sha256", "aes128-sha256"], "pfs": True, "pfsDh": "",
+                "rekeyEsp": 28800, "fullTunnel": True, "remoteNets": [], "dnsServer": ""}
+
+    # -- main loop --
+
+    def run(self):
+        self.load()
+        self.poll_status()
+        while not self.quit:
+            if time.time() - self.last_status > STATUS_EVERY and not self.busy:
+                self.poll_status()
+            with self.lock:
+                self.draw_main()
+            try:
+                ch = self.key()
+            except KeyboardInterrupt:
+                break
+            if ch in (-1, None):
+                continue
+            if ch in (ord("q"), 27):
+                break
+            if ch in (curses.KEY_UP, ord("k")):
+                self.sel = max(0, self.sel - 1)
+            elif ch in (curses.KEY_DOWN, ord("j")):
+                self.sel = min(len(self.profiles) - 1, self.sel + 1)
+            elif ch in (10, 13, curses.KEY_ENTER):
+                self.connect()
+            elif ch == ord("n"):
+                self.edit(self.blank_profile())
+            elif ch == ord("e") and self.current():
+                self.edit(self.current())
+            elif ch == ord("d"):
+                self.delete()
+            elif ch == ord("x"):
+                self.export()
+            elif ch == ord("i"):
+                self.import_()
+            elif ch == ord("s"):
+                self.status_screen()
+            elif ch == curses.KEY_RESIZE:
+                self.scr.clear()
+
+
+def main():
+    if not CTL:
+        sys.exit("swanlink: ipsecctl not found next to this program")
+    if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
+        print(__doc__.strip())
+        return
+    if len(sys.argv) > 1:
+        # Anything else goes to ipsecctl: `swanlink setup`, `swanlink doctor`...
+        os.execve(sys.executable, [sys.executable, CTL] + sys.argv[1:], ENV)
+    locale.setlocale(locale.LC_ALL, "")
+    os.environ.setdefault("ESCDELAY", "25")
+    curses.wrapper(lambda scr: App(scr).run())
+
+
+if __name__ == "__main__":
+    main()

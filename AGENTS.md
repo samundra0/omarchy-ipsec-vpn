@@ -1,6 +1,12 @@
-# IPsec VPN — notes for AI agents
+# Swanlink — notes for AI agents
 
-IPsec VPN is an Omarchy shell **bar plugin** (id `ipsec.panel`) that connects
+Swanlink is an Omarchy shell **bar plugin** (id `ipsec.panel`), plus a
+**terminal app** (`tui/swanlink`, `install.sh`) for Arch, Debian/Ubuntu and the
+RHEL family, both over the same `ipsecctl`. Formerly omarchy-ipsec-vpn: the
+internal name `ipsec-vpn` (`APP` in ipsecctl) stays in every path, system file,
+hold marker and export format so existing installs keep working; only
+user-facing text, the `swanlink` command and the `.swanlink.json` export name
+changed. It connects
 to remote-access IPsec gateways through strongSwan (`swanctl`): IKEv1 PSK +
 XAUTH, IKEv1 PSK only, or IKEv2 PSK + EAP-MSCHAPv2, with an optional one-time
 code appended to the password. Vendor-neutral; FortiGate, Cisco, pfSense etc.
@@ -21,6 +27,30 @@ anything.
 | `system/io.github.samundra0.ipsecvpn.policy` | polkit action, `auth_admin`, annotates `org.freedesktop.policykit.exec.path` |
 | `tests/test_ipsecctl.py` | Unit tests (`bin/test`) |
 | `bin/install` / `bin/uninstall` | Install a checkout into the shell / undo setup and remove the plugin |
+| `tui/swanlink` | Terminal app (Python curses, stdlib). A front end over `ipsecctl`'s JSON commands, like the panel; root via `sudo` (`IPSEC_VPN_ROOT=sudo`), asked for outside curses; any argument is passed to `ipsecctl` |
+| `install.sh` | Non-Omarchy install: program to `~/.local/share/ipsec-vpn/app`, `~/.local/bin/swanlink` symlink; `uninstall` removes both when it runs from there |
+| `extras/strongswan/build`, `build-deb`, `build-rpm`, `build-common.sh` | Rebuild the distro's strongSwan source package with `xauth-generic-otp.patch` (Arch also with IKEv1). Stage lines + compile counter on screen, everything else in `<build dir>/build.log`; build deps removed after |
+
+## Distributions
+
+`family_of()` maps `/etc/os-release` (ID, then ID_LIKE) to `arch`, `debian` or
+`rhel`; `Distro` holds the paths and every package command (install, install
+the rebuilt set, hold/unhold, restore the distro's build, remove, reverse
+deps). Unknown families: setup refuses. Verified in containers:
+
+| | strongSwan | IKEv1 | swanctl / plugins | hold |
+|---|---|---|---|---|
+| Arch | 6.1 | **no** (rebuilt) | `/etc/swanctl`, `/usr/lib/ipsec` | `IgnorePkg` |
+| Debian 12, Ubuntu 22.04/24.04 | 5.9.x, split packages (`charon-systemd`, `strongswan-swanctl`, `libcharon-extauth-plugins` = xauth-generic, `libstrongswan-standard-plugins`) | yes | `/etc/swanctl`, `/usr/lib/ipsec` | `apt-mark hold` on every `+ipsecvpn1` package |
+| EL9/EL10 (Alma, Rocky, CentOS Stream; EPEL) | 6.0.6, one package | yes | `/etc/strongswan/swanctl`, `/usr/lib64/strongswan` | `excludepkgs=strongswan*` in `/etc/dnf/dnf.conf` (skipped if it already has excludes) |
+
+The Debian rebuild needs `fakeroot` as a normal user, and installs every
+rebuilt package that is installed (they depend on each other's exact
+version). Uninstall puts the archive build back with `apt-cache madison` +
+`--allow-downgrades`, or `dnf distro-sync`. Setup's package-manager output
+goes to `~/.local/state/ipsec-vpn/setup.log`; only the build prints. End to
+end tests (install.sh → setup → doctor → load a profile → uninstall) ran in
+systemd containers as a normal user with passwordless sudo.
 
 ## Runtime map
 

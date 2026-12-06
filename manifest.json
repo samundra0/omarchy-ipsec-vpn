@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "ipsec.panel",
-  "name": "IPsec VPN",
+  "name": "Swanlink",
   "version": "0.2.0",
   "author": "Samundra Raj Bajracharya",
   "license": "MIT",
@@ -13,7 +13,7 @@
     "barWidget": "Panel.qml"
   },
   "barWidget": {
-    "displayName": "IPsec VPN",
+    "displayName": "Swanlink",
     "description": "Remote-access IPsec VPN tunnels: profiles, connect and disconnect, live state.",
     "category": "Network",
     "allowMultiple": false,

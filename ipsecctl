@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""ipsecctl: the helper behind the IPsec VPN bar widget.
+"""ipsecctl: the engine of Swanlink, behind both the Omarchy bar widget
+and the `swanlink` terminal app.
 
-Connects Omarchy to remote-access IPsec VPN gateways through strongSwan:
+Connects Linux to remote-access IPsec VPN gateways through strongSwan:
 IKEv1 with a pre-shared key + XAUTH user login (FortiGate, Cisco ASA/IOS,
 Palo Alto, SonicWall, pfSense/OPNsense, Sophos, MikroTik, ...) or IKEv2
 with a pre-shared key + EAP-MSCHAPv2, optionally with a one-time code
@@ -47,6 +48,11 @@ import sys
 import time
 import urllib.parse
 
+# The product is Swanlink; APP is its internal name from before the rename,
+# kept in every path and system file (config, state, root helper, sudoers,
+# swanctl confs, holds) so machines set up earlier keep working.
+NAME = "Swanlink"
+COMMAND = "swanlink"
 APP = "ipsec-vpn"
 PLUGIN_ID = "ipsec.panel"
 HOME = os.path.expanduser("~")
@@ -55,12 +61,17 @@ PROFILES_PATH = os.path.join(CONFIG_DIR, "profiles.json")
 STAGING_DIR = os.path.join(CONFIG_DIR, "swanctl.d")
 STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local/state")), APP)
 LOG_PATH = os.path.join(STATE_DIR, "last-action.log")
+SETUP_LOG = os.path.join(STATE_DIR, "setup.log")
 # What setup changed on this machine, so uninstall undoes exactly that and
 # no more: packages it installed, whether it enabled the service, and the
 # system files it put in place.
 DATA_DIR = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.join(HOME, ".local/share")), APP)
 SETUP_RECORD = os.path.join(DATA_DIR, "setup.json")
 FIRST_RUN_MARK = os.path.join(DATA_DIR, "setup-offered")
+# The terminal app outside Omarchy (install.sh): the program files under the
+# data dir and a `swanlink` command in ~/.local/bin.
+APP_DIR = os.path.join(DATA_DIR, "app")
+LAUNCHER = os.path.join(HOME, ".local", "bin", COMMAND)
 
 PLUGIN_DIR = os.path.dirname(os.path.realpath(__file__))
 HELPER_DIR = "/usr/local/libexec/" + APP
@@ -86,6 +97,321 @@ UNITY_CONF = ("# ipsec-vpn: ask IKEv1 gateways for their split-tunnel networks\n
               "charon {\n    cisco_unity = yes\n}\n")
 SERVICE = "strongswan"
 PKG = "strongswan"
+# Our rebuilt packages carry this in their version (Arch: pkgrel 3.3).
+BUILD_MARK = "ipsecvpn"
+DNF_CONF = "/etc/dnf/dnf.conf"
+DNF_HOLD_MARK = "# ipsec-vpn: keep the strongswan build with the two-factor patch (ipsecctl setup)"
+DNF_HOLD_LINE = "excludepkgs=strongswan*"
+
+
+# ---------------------------------------------------------------- distro ----
+#
+# strongSwan is packaged three ways. Arch builds 6.x without IKEv1, so the
+# package is rebuilt with it and with the two-factor patch. Debian/Ubuntu
+# (5.9, split into charon-systemd, strongswan-swanctl, the xauth plugins in
+# libcharon-extauth-plugins) and the RHEL family (EPEL's 6.0, one package,
+# configs under /etc/strongswan) have IKEv1 and only need the patch. Each
+# family rebuilds its own source package, so the result is the distro's
+# build plus one patch, and holds it from upgrades.
+
+FAMILIES = {
+    "arch": {
+        "label": "Arch",
+        "swanctl_dir": "/etc/swanctl",
+        "lib_dir": "/usr/lib/ipsec",
+        "strongswan_conf": "/etc/strongswan.conf",
+        "strongswan_d": "/etc/strongswan.d",
+        "packages": ["strongswan"],
+        "probe": "strongswan",          # installed means strongSwan is there
+        "build": "build",
+        "tools": ["base-devel", "git"],
+    },
+    "debian": {
+        "label": "Debian/Ubuntu",
+        "swanctl_dir": "/etc/swanctl",
+        "lib_dir": "/usr/lib/ipsec",
+        "strongswan_conf": "/etc/strongswan.conf",
+        "strongswan_d": "/etc/strongswan.d",
+        # The standard plugins carry openssl (AES-GCM, ECP groups); apt
+        # would only recommend them.
+        "packages": ["charon-systemd", "strongswan-swanctl", "libcharon-extauth-plugins",
+                     "libstrongswan-standard-plugins"],
+        "probe": "charon-systemd",
+        "build": "build-deb",
+        "tools": ["dpkg-dev", "fakeroot"],
+    },
+    "rhel": {
+        "label": "RHEL family",
+        "swanctl_dir": "/etc/strongswan/swanctl",
+        "lib_dir": "/usr/lib64/strongswan",
+        "strongswan_conf": "/etc/strongswan/strongswan.conf",
+        "strongswan_d": "/etc/strongswan/strongswan.d",
+        "packages": ["strongswan"],
+        "probe": "strongswan",
+        "build": "build-rpm",
+        "tools": ["rpm-build", "dnf-plugins-core"],
+    },
+}
+
+
+def parse_os_release(text):
+    out = {}
+    for line in str(text or "").splitlines():
+        m = re.match(r'^([A-Z_]+)=(.*)$', line.strip())
+        if m:
+            out[m.group(1)] = m.group(2).strip().strip('"').strip("'")
+    return out
+
+
+def family_of(os_release):
+    """'arch', 'debian', 'rhel' or None, from /etc/os-release fields: ID
+    first, then ID_LIKE (Manjaro/EndeavourOS say arch, Mint/Pop say
+    ubuntu debian, Alma/Rocky/CentOS say rhel centos fedora)."""
+    ids = [os_release.get("ID", "")] + os_release.get("ID_LIKE", "").split()
+    for i in ids:
+        i = i.lower()
+        if i in ("arch", "archarm", "manjaro", "endeavouros", "cachyos", "garuda"):
+            return "arch"
+        if i in ("debian", "ubuntu", "raspbian", "linuxmint", "pop"):
+            return "debian"
+        if i in ("rhel", "centos", "fedora", "almalinux", "rocky", "ol", "amzn"):
+            return "rhel"
+    return None
+
+
+class Distro:
+    """Paths and package commands for one family. Commands are shell
+    strings, because setup and uninstall show them before running them."""
+
+    def __init__(self, family, os_release=None):
+        self.family = family
+        self.os = os_release or {}
+        f = FAMILIES[family]
+        self.label = f["label"]
+        self.pretty = self.os.get("PRETTY_NAME") or f["label"]
+        # False when /etc/os-release named no family we know (setup refuses).
+        self.known = True
+        self.swanctl_dir = f["swanctl_dir"]
+        self.lib_dir = f["lib_dir"]
+        self.strongswan_conf = f["strongswan_conf"]
+        self.strongswan_d = f["strongswan_d"]
+        self.packages = list(f["packages"])
+        self.probe = f["probe"]
+        self.build_script = os.path.join(PLUGIN_DIR, "extras", "strongswan", f["build"])
+        self.tools = list(f["tools"])
+        self.unity_dropin = os.path.join(self.strongswan_d, APP + ".conf")
+        self.conf_glob = os.path.join(self.swanctl_dir, "conf.d", APP + "-*.conf")
+        # Arch's strongSwan lacks IKEv1; elsewhere it is part of the build.
+        self.needs_ikev1_build = family == "arch"
+        self.is_fedora = self.os.get("ID") == "fedora"
+
+    # -- queries (run now) --
+
+    def installed(self, pkg):
+        if self.family == "arch":
+            cmd = ["pacman", "-Q", pkg]
+        elif self.family == "debian":
+            r = subprocess.run(["dpkg-query", "-W", "-f", "${Status}", pkg],
+                               capture_output=True, text=True)
+            return r.returncode == 0 and r.stdout.strip().endswith("ok installed")
+        else:
+            cmd = ["rpm", "-q", pkg]
+        try:
+            return subprocess.run(cmd, capture_output=True).returncode == 0
+        except FileNotFoundError:
+            return False
+
+    def version(self, pkg):
+        if self.family == "arch":
+            cmd = ["pacman", "-Q", pkg]
+        elif self.family == "debian":
+            cmd = ["dpkg-query", "-W", "-f", "${Version}", pkg]
+        else:
+            cmd = ["rpm", "-q", "--qf", "%{VERSION}-%{RELEASE}", pkg]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True)
+        except FileNotFoundError:
+            return ""
+        if r.returncode != 0:
+            return ""
+        out = r.stdout.strip()
+        return out.split()[-1] if self.family == "arch" else out
+
+    def install_time(self):
+        """When the strongSwan package was last installed (epoch), or None."""
+        try:
+            if self.family == "arch":
+                descs = glob.glob(f"/var/lib/pacman/local/{PKG}-[0-9]*/desc")
+                return max(os.stat(d).st_mtime for d in descs) if descs else None
+            if self.family == "debian":
+                lists = glob.glob("/var/lib/dpkg/info/strongswan-libcharon*.list")
+                return max(os.stat(d).st_mtime for d in lists) if lists else None
+            r = subprocess.run(["rpm", "-q", "--qf", "%{INSTALLTIME}", PKG],
+                               capture_output=True, text=True)
+            return float(r.stdout) if r.returncode == 0 else None
+        except (OSError, ValueError):
+            return None
+
+    def held(self):
+        try:
+            if self.family == "arch":
+                with open(PACMAN_CONF) as f:
+                    return bool(re.search(r"^\s*IgnorePkg\s*=.*\bstrongswan\b", f.read(), re.M))
+            if self.family == "debian":
+                r = subprocess.run(["apt-mark", "showhold"], capture_output=True, text=True)
+                return "libcharon-extauth-plugins" in r.stdout.split()
+            with open(DNF_CONF) as f:
+                return DNF_HOLD_MARK in f.read()
+        except (OSError, FileNotFoundError):
+            return False
+
+    def dnf_has_excludes(self):
+        try:
+            with open(DNF_CONF) as f:
+                return bool(re.search(r"^\s*exclude(pkgs)?\s*=", f.read(), re.M))
+        except OSError:
+            return False
+
+    # -- commands (shown, then run by setup/uninstall) --
+
+    def install_cmd(self, pkgs):
+        names = " ".join(shlex.quote(p) for p in pkgs)
+        if self.family == "arch":
+            return f"sudo pacman -S --needed --noconfirm {names}"
+        if self.family == "debian":
+            return ("sudo apt-get update -q"
+                    f" && sudo apt-get install -y --no-install-recommends {names}")
+        # strongSwan comes from EPEL on RHEL and its rebuilds.
+        epel = "" if self.is_fedora else "(rpm -q epel-release >/dev/null || sudo dnf -y install epel-release) && "
+        return f"{epel}sudo dnf -y install {names}"
+
+    def with_tools(self, build, tools, log=None):
+        """Run build with the build tools installed only for it (their
+        install and removal chatter goes to `log` when given)."""
+        if not tools:
+            return build
+        names = " ".join(shlex.quote(t) for t in tools)
+        if self.family == "arch":
+            add = f"sudo pacman -S --needed --asdeps --noconfirm {names}"
+            drop = f"sudo pacman -Rns --noconfirm {names}"
+        elif self.family == "debian":
+            add = f"sudo apt-get install -y --no-install-recommends {names}"
+            drop = f"sudo apt-get purge -y {names}; sudo apt-get autoremove -y --purge"
+        else:
+            add = f"sudo dnf -y install {names}"
+            drop = f"sudo dnf -y remove {names}"
+        if log:
+            to = f" >>{shlex.quote(log)} 2>&1"
+            add = f"{{ {add}; }}{to}"
+            drop = f"{{ {drop}; }}{to}"
+        return f"{add} && ({build}); rc=$?; {drop}; [ $rc -eq 0 ]"
+
+    def install_built_cmd(self, build_dir):
+        """Install the rebuilt packages: on Debian/RHEL the ones that are
+        installed now plus what strongSwan needs (the others stay out)."""
+        q = shlex.quote
+        out = q(os.path.join(build_dir, "out"))
+        if self.family == "arch":
+            return (f"sudo pacman -U --noconfirm "
+                    f"{q(build_dir)}/pkg/{PKG}-[0-9]*-x86_64.pkg.tar.zst")
+        need = " ".join(self.packages)
+        if self.family == "debian":
+            return (f"set --; for f in {out}/*.deb; do"
+                    f" n=$(dpkg-deb -f \"$f\" Package);"
+                    f" if dpkg-query -W -f '${{Status}}' \"$n\" 2>/dev/null | grep -q 'ok installed'"
+                    f" || echo ' {need} ' | grep -q \" $n \"; then set -- \"$@\" \"$f\"; fi; done;"
+                    f" [ $# -gt 0 ] || {{ echo 'no rebuilt packages found'; exit 1; }};"
+                    f" sudo apt-get install -y --allow-downgrades \"$@\"")
+        return (f"set --; for f in {out}/*.rpm; do"
+                f" n=$(rpm -qp --qf '%{{NAME}}' \"$f\" 2>/dev/null);"
+                f" if rpm -q \"$n\" >/dev/null 2>&1 || echo ' {need} ' | grep -q \" $n \";"
+                f" then set -- \"$@\" \"$f\"; fi; done;"
+                f" [ $# -gt 0 ] || {{ echo 'no rebuilt packages found'; exit 1; }};"
+                f" sudo dnf -y install \"$@\"")
+
+    def hold_cmd(self):
+        if self.family == "arch":
+            return (f"grep -qE '^[[:space:]]*IgnorePkg[[:space:]]*=.*\\b{PKG}\\b' {PACMAN_CONF}"
+                    f" || sudo sed -i '/^\\[options\\]/a {HOLD_MARK}\\n{HOLD_LINE}' {PACMAN_CONF}")
+        if self.family == "debian":
+            return (f"dpkg-query -W -f '${{Package}} ${{Version}}\\n'"
+                    f" | awk '/{BUILD_MARK}/ {{print $1}}' | xargs -r sudo apt-mark hold")
+        return (f"grep -qxF {shlex.quote(DNF_HOLD_MARK)} {DNF_CONF}"
+                f" || sudo sed -i '/^\\[main\\]/a {DNF_HOLD_MARK}\\n{DNF_HOLD_LINE}' {DNF_CONF}")
+
+    def unhold_cmd(self):
+        if self.family == "arch":
+            return (f"sudo sed -i '/^{sed_bre(HOLD_MARK)}$/{{N;/\\n{sed_bre(HOLD_LINE)}$/d}}'"
+                    f" {PACMAN_CONF}")
+        if self.family == "debian":
+            return (f"dpkg-query -W -f '${{Package}} ${{Version}}\\n'"
+                    f" | awk '/{BUILD_MARK}/ {{print $1}}' | xargs -r sudo apt-mark unhold")
+        return (f"sudo sed -i '/^{sed_bre(DNF_HOLD_MARK)}$/{{N;/\\n{sed_bre(DNF_HOLD_LINE)}$/d}}'"
+                f" {DNF_CONF}")
+
+    def restore_cmd(self):
+        """Put the distro's own strongSwan back over the rebuilt one."""
+        if self.family == "arch":
+            return f"sudo pacman -S --noconfirm {PKG}"
+        if self.family == "debian":
+            # The newest archive version of each rebuilt package.
+            return (f"dpkg-query -W -f '${{Package}} ${{Version}}\\n'"
+                    f" | awk '/{BUILD_MARK}/ {{print $1}}'"
+                    f" | while read -r p; do"
+                    f" v=$(apt-cache madison \"$p\" | awk 'NR == 1 {{print $3}}');"
+                    f" [ -n \"$v\" ] && echo \"$p=$v\"; done"
+                    f" | xargs -r sudo apt-get install -y --allow-downgrades")
+        return f"sudo dnf -y distro-sync '{PKG}*'"
+
+    def remove_cmd(self, pkgs):
+        names = " ".join(shlex.quote(p) for p in pkgs)
+        if self.family == "arch":
+            return f"sudo pacman -Rsu {names}"
+        if self.family == "debian":
+            return f"sudo apt-get purge -y {names} && sudo apt-get autoremove -y --purge"
+        return f"sudo dnf -y remove {names}"
+
+    def required_by(self, pkg, removing):
+        """None if pkg isn't installed, else (installed packages outside
+        the removal set that need it, packages that use it optionally)."""
+        if not self.installed(pkg):
+            return None
+        if self.family == "arch":
+            r = subprocess.run(["pacman", "-Qi", pkg], capture_output=True, text=True)
+            found = {}
+            for key in ("Required By", "Optional For"):
+                m = re.search(rf"^{key}\s*:\s*(.*(?:\n\s{{2,}}.*)*)", r.stdout, re.M)
+                found[key] = [n for n in (m.group(1).split() if m else [])
+                              if n != "None" and n not in removing]
+            return found["Required By"], found["Optional For"]
+        if self.family == "debian":
+            # What apt would take along: anything beyond the set is needed.
+            r = subprocess.run(["apt-get", "-s", "purge", pkg], capture_output=True, text=True)
+            took = re.findall(r"^Purg (\S+)", r.stdout, re.M)
+            return [n for n in took if n != pkg and n not in removing], []
+        r = subprocess.run(["rpm", "-q", "--whatrequires", "--qf", "%{NAME}\\n", pkg],
+                           capture_output=True, text=True)
+        names = [] if r.returncode != 0 else r.stdout.split()
+        return [n for n in names if n not in removing and not n.startswith(PKG)], []
+
+
+_DISTRO = None
+
+
+def distro():
+    """The running system's family (cached). Falls back to Arch, the one
+    Omarchy runs on, when /etc/os-release names nothing known."""
+    global _DISTRO
+    if _DISTRO is None:
+        try:
+            with open("/etc/os-release") as f:
+                osr = parse_os_release(f.read())
+        except OSError:
+            osr = {}
+        family = family_of(osr)
+        _DISTRO = Distro(family or "arch", osr)
+        _DISTRO.known = family is not None
+    return _DISTRO
 
 # Defaults for a typical remote-access gateway: IKEv1 main mode with a PSK
 # and XAUTH, DH group 14 (modp2048), AES-SHA256, PFS, NAT-T, mode-config
@@ -311,6 +637,11 @@ def cmd_profiles(args=None):
     })
 
 
+def cmd_defaults(args=None):
+    """A blank profile with the defaults, for a new one in the TUI."""
+    emit({"ok": True, "profile": dict(DEFAULTS, name="", xauth="prompt")})
+
+
 def cmd_save(args):
     if args and args[0] == "--file":
         with open(args[1]) as f:
@@ -402,7 +733,7 @@ def import_profiles(doc, existing):
     dropped, given an id and a name no existing profile uses. `existing`
     is the store's {id: profile}. Fails on anything else."""
     if not isinstance(doc, dict) or doc.get("format") != EXPORT_FORMAT:
-        fail("not an IPsec VPN profile export (format is not "
+        fail("not a Swanlink profile export (format is not "
              f"{EXPORT_FORMAT!r})")
     if doc.get("version") != 1:
         fail(f"unsupported export version: {doc.get('version')!r}")
@@ -448,9 +779,9 @@ def cmd_export(args):
     profile = store["profiles"][ident]
     slug = re.sub(r"[^A-Za-z0-9_-]+", "-", str(profile.get("name") or ident)).strip("-") or ident
     os.makedirs(out_dir, exist_ok=True)
-    path, n = os.path.join(out_dir, f"{slug}.ipsecvpn.json"), 2
+    path, n = os.path.join(out_dir, f"{slug}.swanlink.json"), 2
     while os.path.exists(path):
-        path = os.path.join(out_dir, f"{slug}-{n}.ipsecvpn.json")
+        path = os.path.join(out_dir, f"{slug}-{n}.swanlink.json")
         n += 1
     with open(path, "w") as f:
         json.dump(export_document(profile), f, indent=2)
@@ -510,7 +841,7 @@ def cmd_pick_file(args):
         "handle_token": GLib.Variant("s", token),
         "modal": GLib.Variant("b", True),
         "filters": GLib.Variant("a(sa(us))", [
-            ("IPsec VPN profiles", [(0, "*.ipsecvpn.json"), (0, "*.json")]),
+            ("Swanlink profiles", [(0, "*.swanlink.json"), (0, "*.ipsecvpn.json"), (0, "*.json")]),
             ("All files", [(0, "*")])]),
     }
     if os.path.isdir(folder):
@@ -519,7 +850,7 @@ def cmd_pick_file(args):
         bus.call_sync("org.freedesktop.portal.Desktop",
                       "/org/freedesktop/portal/desktop",
                       "org.freedesktop.portal.FileChooser", "OpenFile",
-                      GLib.Variant("(ssa{sv})", ("", "Import IPsec VPN profile", options)),
+                      GLib.Variant("(ssa{sv})", ("", "Import Swanlink profile", options)),
                       GLib.VariantType("(o)"), Gio.DBusCallFlags.NONE, -1, None)
     except GLib.Error as e:
         fail(f"file chooser unavailable: {e.message}")
@@ -700,11 +1031,16 @@ def render_staging(profile):
 # ------------------------------------------------------------ privilege ----
 
 def pkexec(sub, *args):
-    """Run the root helper through polkit; Omarchy's shell shows the
-    password dialog. Returns (code, text)."""
+    """Run the root helper through polkit (Omarchy's shell shows the
+    password dialog), or through sudo when IPSEC_VPN_ROOT=sudo: the
+    terminal UI authenticates sudo itself before it asks. Returns
+    (code, text)."""
     if not os.path.exists(HELPER_PATH):
         return 127, f"root helper missing ({HELPER_PATH}); run setup"
-    cmd = ["pkexec", HELPER_PATH, HOME, sub] + list(args)
+    if os.environ.get("IPSEC_VPN_ROOT") == "sudo":
+        cmd = ["sudo", "-n", HELPER_PATH, HOME, sub] + list(args)
+    else:
+        cmd = ["pkexec", HELPER_PATH, HOME, sub] + list(args)
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
     except subprocess.TimeoutExpired:
@@ -864,10 +1200,9 @@ def charon_is_stale():
     package: it still runs the old build (removing or replacing a package
     does not restart its service)."""
     try:
-        descs = glob.glob(f"/var/lib/pacman/local/{PKG}-[0-9]*/desc")
-        if not descs:
+        installed = distro().install_time()
+        if not installed:
             return False
-        installed = max(os.stat(d).st_mtime for d in descs)
         with open("/proc/stat") as f:
             btime = next(int(l.split()[1]) for l in f if l.startswith("btime "))
         hz = os.sysconf("SC_CLK_TCK")
@@ -897,7 +1232,8 @@ def summarize_error(text):
     bad = [l for l in lines if re.search(
         r"fail|unknown|missing|error|timed out|dismissed|not authorized|"
         r"no .* found for|retransmit|giving up", l, re.I)
-        and not re.search(r"\b0 (?:failed|unloaded)\b|no (?:authorities|pools) found", l)]
+        and not re.search(r"\b0 (?:failed|unloaded)\b|no (?:authorities|pools) found|"
+                          r"plugin '[^']*': failed to load", l)]
     return " | ".join(bad[-3:] or lines[-3:])
 
 
@@ -1118,7 +1454,7 @@ def parse_sas(text, match_id=""):
 # ------------------------------------------------------------ doctor -------
 
 def which_pkg_installed(pkg):
-    return subprocess.run(["pacman", "-Q", pkg], capture_output=True).returncode == 0
+    return distro().installed(pkg)
 
 
 def file_contains(path, needle):
@@ -1135,15 +1471,18 @@ def strongswan_features():
     otp: xauth-generic answers the second (one-time code) prompt and
          stops when the gateway rejects the password or code;
     unity: cisco_unity = yes in strongswan.conf or a strongswan.d file;
-    hold: pacman.conf holds strongswan (IgnorePkg)."""
-    xauth = os.path.join(STRONGSWAN_LIB, "plugins", "libstrongswan-xauth-generic.so")
-    ikev1 = (os.path.exists(xauth) and
-             file_contains(os.path.join(STRONGSWAN_LIB, "libcharon.so.0"),
-                           b"XAuth authentication of"))
+    hold: the package manager keeps the build (IgnorePkg, apt-mark hold,
+          dnf excludepkgs)."""
+    d = distro()
+    xauth = os.path.join(d.lib_dir, "plugins", "libstrongswan-xauth-generic.so")
+    libcharon = sorted(glob.glob(os.path.join(d.lib_dir, "libcharon.so.0*")))
+    ikev1 = (os.path.exists(xauth) and bool(libcharon) and
+             file_contains(libcharon[0], b"XAuth authentication of"))
     otp = (file_contains(xauth, b"%Y#otp") and
            file_contains(xauth, b"rejected by the gateway"))
     unity = False
-    confs = ["/etc/strongswan.conf"] + sorted(glob.glob("/etc/strongswan.d/*.conf"))
+    confs = [d.strongswan_conf] + sorted(glob.glob(os.path.join(d.strongswan_d, "**", "*.conf"),
+                                                   recursive=True))
     for path in confs:
         try:
             with open(path) as f:
@@ -1151,13 +1490,7 @@ def strongswan_features():
                     unity = True
         except OSError:
             pass
-    hold = False
-    try:
-        with open(PACMAN_CONF) as f:
-            hold = bool(re.search(r"^\s*IgnorePkg\s*=.*\bstrongswan\b", f.read(), re.M))
-    except OSError:
-        pass
-    return {"ikev1": ikev1, "otp": otp, "unity": unity, "hold": hold}
+    return {"ikev1": ikev1, "otp": otp, "unity": unity, "hold": d.held()}
 
 
 def service_state(what):
@@ -1197,8 +1530,8 @@ def doctor():
         checks.append({"ok": ok, "label": label, "detail": detail,
                        "optional": optional, "fix": fix})
 
-    pkg_ok = which_pkg_installed(PKG)
-    add(pkg_ok, f"{PKG} package",
+    pkg_ok = which_pkg_installed(distro().probe)
+    add(pkg_ok, "strongSwan package",
         "" if pkg_ok else "strongSwan is not installed", fix="ipsecctl setup")
     active = service_state("is-active")
     stale = active and pkg_ok and charon_is_stale()
@@ -1289,45 +1622,51 @@ def update_record(packages=(), **flags):
 # ----------------------------------------------------------------- setup ----
 
 def setup_steps(pkg_installed, service_enabled, user=None, home=None,
-                features=None, missing_tools=(), stale=False):
+                features=None, missing_tools=(), stale=False, dist=None,
+                can_hold=True):
     """The changes setup makes, as (key, description, shell command).
 
     `key` names what the step records for uninstall. Pure (the machine
     state comes in as arguments), so it is unit-tested. `features` is
     strongswan_features() of the installed package (ignored when it is
-    not installed); `missing_tools` the build tools (base-devel, git) that
-    are not installed, which the build step adds and removes again; `stale`
-    that the running charon is older than the installed package."""
+    not installed); `missing_tools` the build tools that are not installed,
+    which the build step adds and removes again; `stale` that the running
+    charon is older than the installed package; `dist` the Distro (Arch
+    when not given); `can_hold` False when the package manager's config
+    leaves no clean place for the hold (dnf.conf with its own excludes)."""
     user = user or getpass.getuser()
     home = home or HOME
+    dist = dist or Distro("arch")
     feat = features or {}
     q = shlex.quote
     sudoers_line = f"{user} ALL=(root) NOPASSWD: {HELPER_PATH} {home} status"
     tmp = SUDOERS_PATH + ".new"  # sudo ignores files with a dot in their name
     steps = []
-    need_build = not pkg_installed or not (feat.get("ikev1") and feat.get("otp"))
+    if not pkg_installed and not dist.needs_ikev1_build:
+        # Debian/RHEL: the distro's own strongSwan first; the rebuild
+        # starts from its source package (and its exact version).
+        source = {"debian": "apt", "rhel": "dnf" if dist.is_fedora else "EPEL"}[dist.family]
+        steps.append(("package", f"Install strongSwan ({source})",
+                      dist.install_cmd(dist.packages)))
+    have_ikev1 = feat.get("ikev1") or (not pkg_installed and not dist.needs_ikev1_build)
+    need_build = (not pkg_installed and dist.needs_ikev1_build) or not (have_ikev1 and feat.get("otp"))
     if need_build:
-        # Arch's own package, rebuilt with IKEv1 and the XAuth one-time-code
-        # patch (extras/strongswan); its make dependencies are removed again.
-        build = (f"{q(BUILD_SCRIPT)} {q(BUILD_DIR)}"
-                 f" && sudo pacman -U --noconfirm {q(BUILD_DIR)}/pkg/{PKG}-[0-9]*-x86_64.pkg.tar.zst")
-        if missing_tools:
-            # Only for the build: installed as dependencies, removed after,
-            # whether the build worked or not.
-            tools = " ".join(q(t) for t in missing_tools)
-            build = (f"sudo pacman -S --needed --asdeps --noconfirm {tools}"
-                     f" && ({build}); rc=$?;"
-                     f" sudo pacman -Rns --noconfirm {tools}; [ $rc -eq 0 ]")
-        steps.append(("package" if not pkg_installed else "build",
-                      f"Build and install {PKG} with IKEv1 + two-factor (a few minutes)",
-                      build))
-    if need_build or not feat.get("hold"):
-        steps.append(("hold", f"Hold {PKG} in {PACMAN_CONF} so upgrades keep this build",
-                      f"grep -qE '^[[:space:]]*IgnorePkg[[:space:]]*=.*\\b{PKG}\\b' {PACMAN_CONF}"
-                      f" || sudo sed -i '/^\\[options\\]/a {HOLD_MARK}\\n{HOLD_LINE}' {PACMAN_CONF}"))
+        what = "IKEv1 + two-factor" if dist.needs_ikev1_build else "the two-factor patch"
+        build = (f"{q(dist.build_script)} {q(BUILD_DIR)}"
+                 f" && echo '  Installing the rebuilt packages'"
+                 f" && ( {dist.install_built_cmd(BUILD_DIR)} ) >>{q(SETUP_LOG)} 2>&1")
+        # The build tools are only there for the build, and removed after,
+        # whether it worked or not.
+        build = dist.with_tools(build, missing_tools, SETUP_LOG)
+        key = "package" if not pkg_installed and dist.needs_ikev1_build else "build"
+        steps.append((key, f"Rebuild the {dist.label} strongSwan package with {what}"
+                           " (a few minutes)", build))
+    if (need_build or not feat.get("hold")) and can_hold:
+        steps.append(("hold", "Hold strongSwan so upgrades keep this build",
+                      dist.hold_cmd()))
     if not feat.get("unity"):
         steps.append(("unity", "Ask gateways for their split-tunnel networks (cisco_unity)",
-                      f"printf %s {q(UNITY_CONF)} | sudo install -D -o root -g root -m 0644 /dev/stdin {q(UNITY_DROPIN)}"))
+                      f"printf %s {q(UNITY_CONF)} | sudo install -D -o root -g root -m 0644 /dev/stdin {q(dist.unity_dropin)}"))
     if not service_enabled:
         # restart, not enable --now: a charon left running after its package
         # was removed keeps the old build in memory, and --now leaves it be.
@@ -1354,6 +1693,19 @@ def setup_steps(pkg_installed, service_enabled, user=None, home=None,
     return steps
 
 
+def run_setup_step(command, show=False):
+    """Run one setup step. Package-manager output goes to SETUP_LOG; the
+    build step (`show`) prints its own short stage lines. sudo asks on the
+    terminal either way."""
+    with open(SETUP_LOG, "a") as log:
+        log.write(f"\n$ {command}\n")
+        log.flush()
+        if show:
+            return subprocess.call(command, shell=True) == 0
+        return subprocess.call(command, shell=True, stdout=log, stderr=subprocess.STDOUT,
+                               stdin=subprocess.DEVNULL) == 0
+
+
 def cmd_setup(args):
     """Human-readable: the one command people run in a terminal. Every
     change is written to SETUP_RECORD as soon as it happens, so uninstall
@@ -1361,34 +1713,66 @@ def cmd_setup(args):
     if args and args[0] == "--terminal":
         open_terminal(["setup"])
         emit({"ok": True, "launched": True})
-    pkg_installed = which_pkg_installed(PKG)
-    previous = ""
-    if pkg_installed:
-        r = subprocess.run(["pacman", "-Q", PKG], capture_output=True, text=True)
-        previous = r.stdout.split()[1] if r.returncode == 0 and len(r.stdout.split()) > 1 else ""
-    tools = [t for t in ("base-devel", "git") if not which_pkg_installed(t)]
+    dist = distro()
+    if not dist.known:
+        print(f"Swanlink setup supports Arch, Debian/Ubuntu and the RHEL family;"
+              f" this is {dist.pretty}. Nothing changed.")
+        sys.exit(1)
+    pkg_installed = dist.installed(dist.probe)
+    previous = dist.version(dist.probe) if pkg_installed else ""
+    tools = [t for t in dist.tools if not dist.installed(t)]
+    had_epel = dist.family == "rhel" and dist.installed("epel-release")
     steps = setup_steps(pkg_installed, service_state("is-enabled"),
                         features=strongswan_features() if pkg_installed else None,
                         missing_tools=tools,
-                        stale=pkg_installed and service_state("is-active") and charon_is_stale())
-    print(f"IPsec VPN setup: {len(steps)} step(s).\n")
-    for _, label, command in steps:
-        print(f"  - {label}\n      $ {command}")
-    print()
-    if subprocess.call(["sudo", "-v", "-p", "[sudo] password for %u (IPsec VPN setup): "]) != 0:
+                        stale=pkg_installed and service_state("is-active") and charon_is_stale(),
+                        dist=dist,
+                        can_hold=not (dist.family == "rhel" and dist.dnf_has_excludes()
+                                      and not dist.held()))
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(SETUP_LOG, "w") as log:
+        log.write(f"Swanlink setup on {dist.pretty}, {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+        for _, label, command in steps:
+            log.write(f"\n# {label}\n$ {command}\n")
+    print(f"Swanlink setup on {dist.pretty}: {len(steps)} step(s).\n")
+    for _, label, _ in steps:
+        print(f"  - {label}")
+    print(f"\nThe commands and their output go to {SETUP_LOG.replace(HOME, '~', 1)}.\n",
+          flush=True)
+    # Passwordless sudo first: `sudo -v` asks anyway when any of the user's
+    # sudoers rules wants a password (Ubuntu cloud images: group sudo).
+    if (subprocess.call(["sudo", "-n", "true"], stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL) != 0 and
+            subprocess.call(["sudo", "-v", "-p", "[sudo] password for %u (Swanlink setup): "]) != 0):
         print("sudo failed; nothing changed.")
         sys.exit(1)
     for key, label, command in steps:
-        print(f"+ {label}")
-        if subprocess.call(command, shell=True) != 0:
-            print(f"  failed: {command}")
+        print(f"+ {label}", flush=True)
+        if not run_setup_step(command, show=dist.build_script in command):
+            print(f"\n  failed. Last lines of {SETUP_LOG}:")
+            try:
+                with open(SETUP_LOG, errors="replace") as f:
+                    for line in f.read().splitlines()[-20:]:
+                        print("  | " + line)
+            except OSError:
+                pass
             sys.exit(1)
         if key == "package":
-            update_record(packages=[PKG], strongswanBuild=True)
+            # Setup installed strongSwan (and EPEL, if it had to): uninstall
+            # removes them again.
+            added = list(dist.packages)
+            if dist.family == "rhel" and not had_epel and dist.installed("epel-release"):
+                added.append("epel-release")
+            update_record(packages=added,
+                          strongswanBuild=dist.needs_ikev1_build or None)
         elif key == "build":
-            # Arch's build was there before: uninstall puts it back. A rebuild
-            # over setup's own build keeps what the record already says.
-            if not read_record().get("strongswanBuild"):
+            # The distro's build was there before setup: uninstall puts it
+            # back. A rebuild over setup's own build or over a strongSwan
+            # setup installed keeps what the record already says.
+            rec = read_record()
+            if rec.get("packages"):
+                update_record(strongswanBuild=True)
+            elif not rec.get("strongswanBuild"):
                 update_record(strongswanBuild=True, replaced=previous or True)
         elif key == "hold":
             update_record(hold=True)
@@ -1405,7 +1789,9 @@ def cmd_setup(args):
     for c in d["checks"]:
         mark = "ok " if c["ok"] else ("-- " if c.get("optional") else "!! ")
         print(f"{mark} {c['label']}" + (f": {c['detail']}" if c["detail"] else ""))
-    print("\nReady. Add a profile in the panel." if d["ok"]
+    where = ("the panel" if os.path.basename(PLUGIN_DIR) == PLUGIN_ID
+             else "swanlink (the terminal app)")
+    print(f"\nReady. Add a profile in {where}." if d["ok"]
           else "\nSome checks still fail; see above.")
     sys.exit(0 if d["ok"] else 1)
 
@@ -1444,33 +1830,21 @@ def cmd_service(args):
 
 # ------------------------------------------------------------- uninstall ----
 
-def required_by_others(pkg, removing):
-    """None if pkg isn't installed, else (packages outside the removal set
-    that require it, packages that use it optionally)."""
-    r = subprocess.run(["pacman", "-Qi", pkg], capture_output=True, text=True)
-    if r.returncode != 0:
-        return None
-    found = {}
-    for key in ("Required By", "Optional For"):
-        m = re.search(rf"^{key}\s*:\s*(.*(?:\n\s{{2,}}.*)*)", r.stdout, re.M)
-        found[key] = [n for n in (m.group(1).split() if m else [])
-                      if n != "None" and n not in removing]
-    return found["Required By"], found["Optional For"]
-
-
 def sed_bre(text):
     """Escape text for a sed basic regex inside /.../ (no quotes in it)."""
     return re.sub(r"([\\/.*\[\]^$])", r"\\\1", text)
 
 
-def uninstall_plan(record, opts, present, required):
+def uninstall_plan(record, opts, present, required, dist=None):
     """What uninstall does, as (description, shell command or None) steps.
 
     record: SETUP_RECORD. opts: {"keepProfiles", "allPackages"}.
-    present: {"helper", "system", "config", "state", "data", "plugin"}
-    booleans. required(pkg, removing) -> None if not installed, else
-    (required by, optional for). Pure, for testing."""
+    present: {"helper", "system", "config", "state", "data", "plugin",
+    "app"} booleans. required(pkg, removing) -> None if not installed, else
+    (required by, optional for). dist: the Distro (Arch when not given).
+    Pure, for testing."""
     q = shlex.quote
+    dist = dist or Distro("arch")
     steps = []
     # Tunnels first, while the helper still exists: terminate ours, drop
     # our swanctl configs and reload, so nothing of ours stays loaded.
@@ -1480,7 +1854,7 @@ def uninstall_plan(record, opts, present, required):
                       f" sudo {q(HELPER_PATH)} {q(HOME)} undeploy"))
     else:
         steps.append(("Remove this plugin's strongSwan configs",
-                      f"sudo sh -c 'rm -f {SWANCTL_CONF_GLOB};"
+                      f"sudo sh -c 'rm -f {dist.conf_glob};"
                       f" systemctl is-active -q {SERVICE} && swanctl --load-all || true'"))
     if present.get("system") or record.get("files"):
         steps.append(("Remove the root helper, polkit policy and sudoers entry",
@@ -1490,24 +1864,24 @@ def uninstall_plan(record, opts, present, required):
     # replaced (with the hold gone first, or pacman would skip it).
     if record.get("unity"):
         steps.append(("Remove the split-tunnel setting (cisco_unity drop-in)",
-                      f"sudo rm -f {q(UNITY_DROPIN)}"))
+                      f"sudo rm -f {q(dist.unity_dropin)}"))
     if record.get("hold"):
-        steps.append((f"Release the {PKG} hold in {PACMAN_CONF}",
-                      f"sudo sed -i '/^{sed_bre(HOLD_MARK)}$/{{N;/\\n{sed_bre(HOLD_LINE)}$/d}}' {PACMAN_CONF}"))
+        steps.append(("Release the strongSwan hold", dist.unhold_cmd()))
     replaced = record.get("replaced")
-    if replaced and PKG not in record.get("packages", []):
+    ours = record.get("packages", [])
+    if replaced and not ours:
         was = f" {replaced}" if isinstance(replaced, str) else ""
-        steps.append((f"Reinstall Arch's {PKG} (setup replaced{was} with the IKEv1 build)",
-                      f"sudo pacman -S --noconfirm {PKG}"
+        steps.append((f"Reinstall {dist.label}'s strongSwan (setup replaced{was} with its rebuild)",
+                      f"{dist.restore_cmd()}"
                       f" && (systemctl is-active -q {SERVICE}"
                       f" && sudo systemctl restart {SERVICE} || true)"))
-    elif record.get("unity") and PKG not in record.get("packages", []):
+    elif record.get("unity") and not ours:
         steps.append(("Restart strongSwan without the split-tunnel setting",
                       f"systemctl is-active -q {SERVICE}"
                       f" && sudo systemctl restart {SERVICE} || true"))
-    candidates = list(record.get("packages", []))
-    if opts.get("allPackages") and PKG not in candidates:
-        candidates.append(PKG)
+    candidates = list(ours)
+    if opts.get("allPackages"):
+        candidates += [p for p in dist.packages if p not in candidates]
     removing = set(candidates)
     remove, keep = [], []
     for pkg in candidates:
@@ -1522,7 +1896,7 @@ def uninstall_plan(record, opts, present, required):
                       f"sudo systemctl disable --now {SERVICE} 2>/dev/null; true"))
     if remove:
         names = " ".join(p for p, _, _ in remove)
-        steps.append((f"Remove packages: {names}", f"sudo pacman -Rsu {names}"))
+        steps.append((f"Remove packages: {names}", dist.remove_cmd([p for p, _, _ in remove])))
         for pkg, _, optional in remove:
             if optional:
                 steps.append((f"  note: {pkg} is optional for {', '.join(optional[:4])}", None))
@@ -1536,6 +1910,8 @@ def uninstall_plan(record, opts, present, required):
             steps.append((f"Delete {label} ({home(path)})", None))
     if present.get("plugin"):
         steps.append(("Remove the plugin from the bar", None))
+    if present.get("app"):
+        steps.append((f"Remove the swanlink program ({home(APP_DIR)}, {home(LAUNCHER)})", None))
     return steps
 
 
@@ -1559,6 +1935,7 @@ def cmd_uninstall(args):
         except EOFError:
             pass
     plugin_dir = PLUGIN_DIR if os.path.basename(PLUGIN_DIR) == PLUGIN_ID else ""
+    standalone = os.path.realpath(PLUGIN_DIR) == os.path.realpath(APP_DIR)
     present = {
         "helper": os.path.exists(HELPER_PATH),
         "system": any(os.path.exists(p) for p in (HELPER_PATH, POLICY_PATH)),
@@ -1566,10 +1943,11 @@ def cmd_uninstall(args):
         "state": os.path.exists(STATE_DIR),
         "data": os.path.exists(DATA_DIR),
         "plugin": bool(plugin_dir),
+        "app": standalone,
     }
     record = read_record()
-    steps = uninstall_plan(record, opts, present, required_by_others)
-    print("IPsec VPN uninstall will:")
+    steps = uninstall_plan(record, opts, present, distro().required_by, dist=distro())
+    print("Swanlink uninstall will:")
     for desc, _ in steps:
         print("  -", desc)
     if not record.get("packages") and not opts["allPackages"]:
@@ -1589,15 +1967,28 @@ def cmd_uninstall(args):
             print("No answer; nothing changed. Use --yes to skip the question.")
             sys.exit(1)
     if any(cmd for _, cmd in steps):
-        if subprocess.call(["sudo", "-v", "-p",
-                            "[sudo] password for %u (IPsec VPN uninstall): "]) != 0:
+        if (subprocess.call(["sudo", "-n", "true"], stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL) != 0 and
+                subprocess.call(["sudo", "-v", "-p",
+                                 "[sudo] password for %u (Swanlink uninstall): "]) != 0):
             print("sudo failed; nothing changed.")
             sys.exit(1)
     for desc, cmd in steps:
         if cmd:
-            print("+", desc)
-            if subprocess.call(cmd, shell=True) != 0:
+            print("+", desc, flush=True)
+            # pacman asks before it removes packages: that one stays on the
+            # terminal. Everything else is shown only when it fails.
+            if "pacman -Rsu" in cmd:
+                ok = subprocess.call(cmd, shell=True) == 0
+                out = ""
+            else:
+                r = subprocess.run(cmd, shell=True, stdin=subprocess.DEVNULL, text=True,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                ok, out = r.returncode == 0, r.stdout or ""
+            if not ok:
                 print(f"  failed; continuing ({cmd})")
+                for line in out.splitlines()[-15:]:
+                    print("  | " + line)
     dirs = [STATE_DIR, DATA_DIR] + ([] if opts["keepProfiles"] else [CONFIG_DIR])
     for path in dirs:
         shutil.rmtree(path, ignore_errors=True)
@@ -1608,7 +1999,10 @@ def cmd_uninstall(args):
         for name in os.listdir(parent):
             if name.startswith("." + PLUGIN_ID + ".bak."):
                 shutil.rmtree(os.path.join(parent, name), ignore_errors=True)
-    print("IPsec VPN is uninstalled.")
+    if standalone and os.path.islink(LAUNCHER) and \
+            os.path.realpath(LAUNCHER).startswith(os.path.realpath(APP_DIR) + os.sep):
+        os.remove(LAUNCHER)
+    print("Swanlink is uninstalled.")
 
 
 # ---------------------------------------------------------------- main ----
@@ -1618,6 +2012,7 @@ COMMANDS = {
     "setup": cmd_setup,
     "first-run": cmd_first_run,
     "profiles": cmd_profiles,
+    "defaults": cmd_defaults,
     "save": cmd_save,
     "delete": cmd_delete,
     "select": cmd_select,
