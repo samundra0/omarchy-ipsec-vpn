@@ -55,7 +55,7 @@ From a clone: `bin/install`.
 | strongSwan **with IKEv1 and the two-factor patch**, only if the installed one lacks them (Arch's lacks IKEv1). Built from Arch's own package in a few minutes; `base-devel` and `git` are added for the build and removed after if you didn't have them | `extras/strongswan/build`, then `pacman -U` |
 | A hold so upgrades keep that build | `IgnorePkg = strongswan` in `/etc/pacman.conf` (marked line) |
 | Split tunnels: ask the gateway which networks go through the VPN | `cisco_unity = yes` in `/etc/strongswan.d/ipsec-vpn.conf` |
-| strongSwan service, **only if it isn't enabled** | `systemctl enable --now strongswan` |
+| strongSwan service, **only if it isn't enabled** | `systemctl enable strongswan`, then `systemctl restart strongswan` |
 | Root helper (connect, disconnect, status; nothing else) | `/usr/local/libexec/ipsec-vpn/ipsec-vpn-root` |
 | polkit policy, so the password prompt reads "IPsec VPN wants to…" | `/usr/share/polkit-1/actions/io.github.samundra0.ipsecvpn.policy` |
 | sudoers entry: passwordless **status reads only**, so the bar can poll | `/etc/sudoers.d/ipsec-vpn` (checked with `visudo` first) |

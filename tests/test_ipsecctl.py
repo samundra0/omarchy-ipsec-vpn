@@ -326,6 +326,14 @@ class SetupAndUninstall(unittest.TestCase):
         # The debug package is not installed.
         self.assertIn("strongswan-[0-9]*-x86_64.pkg.tar.zst", cmd)
 
+    def test_service_step_restarts_a_stale_daemon(self):
+        # A charon still running after its package was removed must be
+        # replaced; `enable --now` would leave the old build running.
+        steps = self.ctl.setup_steps(False, False, "alice", "/home/alice")
+        cmd = dict((k, c) for k, _, c in steps)["service"]
+        self.assertIn("systemctl restart strongswan", cmd)
+        self.assertNotIn("--now", cmd)
+
     def test_build_tools_are_added_for_the_build_and_removed_after(self):
         cmd = self.ctl.setup_steps(False, False, "alice", "/home/alice",
                                    missing_tools=["base-devel", "git"])[0][2]

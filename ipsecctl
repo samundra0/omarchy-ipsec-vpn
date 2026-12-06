@@ -1215,8 +1215,10 @@ def setup_steps(pkg_installed, service_enabled, user=None, home=None,
         steps.append(("unity", "Ask gateways for their split-tunnel networks (cisco_unity)",
                       f"printf %s {q(UNITY_CONF)} | sudo install -D -o root -g root -m 0644 /dev/stdin {q(UNITY_DROPIN)}"))
     if not service_enabled:
-        steps.append(("service", "Enable and start the strongSwan service",
-                      f"sudo systemctl enable --now {SERVICE}"))
+        # restart, not enable --now: a charon left running after its package
+        # was removed keeps the old build in memory, and --now leaves it be.
+        steps.append(("service", "Enable and (re)start the strongSwan service",
+                      f"sudo systemctl enable {SERVICE} && sudo systemctl restart {SERVICE}"))
     elif need_build or not feat.get("unity"):
         # A running charon keeps the old library and settings until restarted.
         steps.append(("restart", "Restart strongSwan to load the new build and settings",
