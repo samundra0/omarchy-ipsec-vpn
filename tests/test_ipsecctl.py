@@ -87,7 +87,7 @@ class Normalize(unittest.TestCase):
         # A profile made from scratch: IKEv1 main mode, DH 14, PFS, NAT-T,
         # mode config, full tunnel; vendor specifics are opt-in.
         p = self.ctl.normalize_profile({"gateway": "203.0.113.10"})
-        self.assertEqual(p["dh"], "modp2048")
+        self.assertEqual(p["dh"], ["modp2048"])
         self.assertEqual(p["ike"], 1)
         self.assertFalse(p["aggressive"])
         self.assertTrue(p["pfs"])
@@ -103,6 +103,32 @@ class Normalize(unittest.TestCase):
     def test_proposals_are_lowercased(self):
         p = self.ctl.normalize_profile(dict(BASE, esp=["AES256-SHA1"]))
         self.assertEqual(p["esp"], ["aes256-sha1"])
+
+    def test_old_single_dh_becomes_list_and_pfs_follows_it(self):
+        p = self.ctl.normalize_profile(dict(BASE, dh="modp1536"))
+        self.assertEqual(p["dh"], ["modp1536"])
+        self.assertEqual(p["pfsDh"], "modp1536")
+
+    def test_dh_list_is_deduplicated_and_validated(self):
+        p = self.ctl.normalize_profile(dict(BASE, dh=["MODP1536", "modp1536", "ecp256"]))
+        self.assertEqual(p["dh"], ["modp1536", "ecp256"])
+        with self.assertRaises(SystemExit):
+            self.ctl.normalize_profile(dict(BASE, dh=[]))
+        with self.assertRaises(SystemExit):
+            self.ctl.normalize_profile(dict(BASE, dh=["modp1536", "x; rm"]))
+
+    def test_xauth_mode_is_derived_for_old_profiles(self):
+        self.assertEqual(self.ctl.normalize_profile(BASE)["xauth"], "save")
+        self.assertEqual(self.ctl.normalize_profile(dict(BASE, **{"pass": ""}))["xauth"], "prompt")
+        with self.assertRaises(SystemExit):
+            self.ctl.normalize_profile(dict(BASE, xauth="maybe"))
+
+    def test_dpd_zero_means_off_but_lifetimes_stay_positive(self):
+        self.assertEqual(self.ctl.normalize_profile(dict(BASE, dpdDelay=0))["dpdDelay"], 0)
+        with self.assertRaises(SystemExit):
+            self.ctl.normalize_profile(dict(BASE, dpdDelay=-1))
+        with self.assertRaises(SystemExit):
+            self.ctl.normalize_profile(dict(BASE, rekeyEsp=0))
 
 
 class Render(unittest.TestCase):
@@ -230,6 +256,23 @@ class Render(unittest.TestCase):
         self.assertIn("  eap-corp {\n    id = alice\n    secret = pw\n", text)
         # The gateway still authenticates with the PSK.
         self.assertIn("ike-corp {", text)
+
+    def test_several_phase1_groups_and_separate_pfs_group(self):
+        # FortiClient-style: phase 1 offers DH 5 and 14, phase 2 uses 5.
+        text = self.ctl.render_profile(dict(BASE, dh=["modp1536", "modp2048"],
+                                            pfsDh="modp1536"))
+        self.assertIn("proposals = aes128-sha256-modp1536-modp2048, "
+                      "aes256-sha256-modp1536-modp2048", text)
+        self.assertIn("esp_proposals = aes128-sha256-modp1536, "
+                      "aes256-sha256-modp1536", text)
+
+    def test_xauth_disabled_is_psk_only_even_with_stored_user(self):
+        text = self.ctl.render_profile(dict(BASE, xauth="disable"))
+        self.assertNotIn("xauth", text)
+        self.assertIn("local-psk {", text)
+
+    def test_dpd_off_renders_zero(self):
+        self.assertIn("dpd_delay = 0", self.ctl.render_profile(dict(BASE, dpdDelay=0)))
 
     def test_ikev2_without_user_is_psk_only(self):
         text = self.ctl.render_profile(dict(BASE, ike=2, user=""))

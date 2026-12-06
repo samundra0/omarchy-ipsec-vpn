@@ -61,11 +61,16 @@ is made, so uninstall can undo exactly those and nothing else.
 ## Use
 
 1. Click the VPN icon in the bar, then **Add profile**.
-2. Fill in the **gateway** and **pre-shared key**. Leave username and password
-   blank to be asked each time. Turn on **Two-factor** if your VPN wants a
-   one-time code.
-3. Open **Advanced** if your gateway needs something other than the defaults
-   (see [Gateway notes](#gateway-notes)).
+2. Fill in the **remote gateway** and **pre-shared key**. Under
+   **Authentication (XAuth)** pick **Prompt on login** (asked each time),
+   **Save login** (username and password stored) or **Disable** (pre-shared
+   key only). Turn on **Two-factor** if your VPN wants a one-time code.
+3. Open **Advanced Settings** if your gateway needs something other than the
+   defaults (see [Gateway notes](#gateway-notes)). It is laid out like
+   FortiClient's IPsec form: **VPN Settings** (IKE version, main/aggressive
+   mode), **Phase 1** (IKE proposals, DH groups, key life, Local ID, dead peer
+   detection, NAT traversal) and **Phase 2** (proposals, key life, PFS and its
+   DH group), so values can be copied across field by field.
 4. **Save**, then **Connect**. Approve the password prompt.
 
 Right-click the bar icon to disconnect. Keyboard: arrows move between
@@ -76,12 +81,12 @@ profiles, Enter connects, Esc closes.
 Defaults: IKEv1 main mode, AES-256/128 with SHA-256, DH group 14
 (`modp2048`), PFS on, NAT-T on, the gateway assigns your address (mode config),
 all traffic through the tunnel. Match these to the gateway's phase 1 / phase 2
-settings in **Advanced**:
+settings in **Advanced Settings**:
 
 | Gateway | Usually needs |
 |---|---|
-| FortiGate | DH group from the tunnel's phase 1 (FortiClient profiles are often `modp1536` = group 5). **Aggressive mode** if the tunnel has a peer ID; put that ID in **Local IKE ID**. Two-factor for FortiToken. |
-| Cisco ASA / IOS (EasyVPN) | **Aggressive mode**; **Local IKE ID** = the group name, **Pre-shared key** = the group password. Often `aes256-sha1`, `modp1024` on older boxes. |
+| FortiGate | DH group from the tunnel's phase 1 (FortiClient profiles are often `modp1536` = group 5). **Aggressive mode** if the tunnel has a peer ID; put that ID in **Local ID** (Phase 1). Two-factor for FortiToken. |
+| Cisco ASA / IOS (EasyVPN) | **Aggressive mode**; **Local ID** = the group name, **Pre-shared key** = the group password. Often `aes256-sha1`, `modp1024` on older boxes. |
 | pfSense / OPNsense (IKEv1 mobile) | Whatever the Mobile Clients phase 1 says; main mode with XAUTH by default. |
 | IKEv2 servers | Turn on **IKEv2**; the PSK must be the one the server authenticates with. |
 
@@ -96,8 +101,8 @@ detail with `sudo journalctl -fu strongswan`.
 
 | Error | Meaning |
 |---|---|
-| `NO_PROPOSAL_CHOSEN` / `no acceptable proposal` | Phase 1 or 2 algorithms or DH group don't match: fix them in **Advanced**. |
-| `AUTHENTICATION_FAILED` before the login | Wrong pre-shared key or Local IKE ID; or the gateway wants aggressive mode. |
+| `NO_PROPOSAL_CHOSEN` / `no acceptable proposal` | Phase 1 or 2 algorithms or DH group don't match: fix them in **Advanced Settings**. |
+| `AUTHENTICATION_FAILED` before the login | Wrong pre-shared key or Local ID; or the gateway wants aggressive mode. |
 | XAuth failed | Wrong username/password/code. |
 | Timeout, no answer | Gateway unreachable, UDP 500/4500 blocked, or a wrong gateway address. |
 

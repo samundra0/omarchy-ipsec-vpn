@@ -85,7 +85,9 @@ DEFAULTS = {
     "mfa": False,
     "ike": 1,
     "aggressive": False,
-    "dh": "modp2048",
+    "dh": ["modp2048"],
+    "pfsDh": "",
+    "xauth": "",
     "phase1": ["aes256-sha256", "aes128-sha256"],
     "esp": ["aes256-sha256", "aes128-sha256"],
     "pfs": True,
@@ -180,11 +182,39 @@ def normalize_profile(profile, new_id=""):
         fail("ike must be 1 or 2")
     merged["ike"] = int(ike)
 
-    dh = str(merged.get("dh") or "").strip()
-    if not DH_RE.match(dh):
-        fail(f"dh must be a strongSwan DH group name (e.g. modp2048), "
-             f"got {dh!r}")
-    merged["dh"] = dh
+    # Phase 1 may offer several DH groups (FortiClient's checkbox grid);
+    # an older profile stores one group as a plain string.
+    dh = merged.get("dh") or []
+    if isinstance(dh, str):
+        dh = [dh]
+    if not isinstance(dh, list):
+        fail("dh must be a DH group name or a list of them")
+    groups = []
+    for g in dh:
+        g = str(g).strip().lower()
+        if not DH_RE.match(g):
+            fail(f"dh must be a strongSwan DH group name (e.g. modp2048), "
+                 f"got {g!r}")
+        if g not in groups:
+            groups.append(g)
+    if not groups:
+        fail("dh needs at least one group")
+    merged["dh"] = groups
+    # Phase 2 PFS group; unset means the first phase 1 group.
+    pfs_dh = str(merged.get("pfsDh") or "").strip().lower() or groups[0]
+    if not DH_RE.match(pfs_dh):
+        fail(f"pfsDh must be a strongSwan DH group name, got {pfs_dh!r}")
+    merged["pfsDh"] = pfs_dh
+
+    # User login (XAUTH on IKEv1, EAP on IKEv2), as FortiClient words it:
+    # save = username and password stored, prompt = asked at connect,
+    # disable = pre-shared key only. Older profiles have no field.
+    xauth = str(merged.get("xauth") or "").strip().lower()
+    if not xauth:
+        xauth = "save" if merged.get("user") and merged.get("pass") else "prompt"
+    if xauth not in ("save", "prompt", "disable"):
+        fail("xauth must be save, prompt or disable")
+    merged["xauth"] = xauth
 
     if merged.get("localId") is None:
         merged["localId"] = ""
@@ -202,7 +232,8 @@ def normalize_profile(profile, new_id=""):
             value = int(merged.get(key) or 0)
         except (TypeError, ValueError):
             fail(f"{key} must be a positive number of seconds")
-        if value <= 0:
+        # dpdDelay 0 turns dead peer detection off (swanctl's default).
+        if value < 0 or (value == 0 and key != "dpdDelay"):
             fail(f"{key} must be a positive number of seconds")
         merged[key] = value
 
@@ -331,9 +362,12 @@ def _q(value):
 
 
 def proposal_line(base, dh):
-    """One charon proposal token: enc-prf(-dh)."""
+    """One charon proposal token: enc-prf-dh[-dh...] (one proposal may
+    offer several DH groups), or enc-prf-none without one."""
+    if isinstance(dh, str):
+        dh = [dh] if dh else []
     if dh:
-        return f"{base}-{dh}"
+        return base + "-" + "-".join(dh)
     return f"{base}-none"
 
 
@@ -350,13 +384,16 @@ def render_profile(profile):
     proves itself with the PSK), PSK only otherwise."""
     ident = profile["id"]
     ike = profile["ike"]
-    # The IKE SA always negotiates the profile's DH group.
-    p1 = ", ".join(proposal_line(b, profile["dh"]) for b in profile["phase1"])
+    # The IKE SA negotiates one of the profile's phase 1 DH groups; PFS
+    # uses pfsDh, or the first phase 1 group when unset.
+    groups = profile["dh"] if isinstance(profile["dh"], list) else [profile["dh"]]
+    pfs_dh = profile.get("pfsDh") or groups[0]
+    p1 = ", ".join(proposal_line(b, groups) for b in profile["phase1"])
     # PFS on: each ESP proposal carries the DH group; off: the no-DH form.
     # IKEv1 Quick Mode keys exchange with the first proposal's group, so a
     # mixed DH+none list only adds proposals a gateway never picks.
     if profile.get("pfs", True):
-        esp = ", ".join(f"{b}-{profile['dh']}" for b in profile["esp"])
+        esp = ", ".join(f"{b}-{pfs_dh}" for b in profile["esp"])
     else:
         esp = ", ".join(f"{b}-none" for b in profile["esp"])
 
@@ -387,7 +424,8 @@ def render_profile(profile):
     lines.append(f"    dpd_delay = {profile['dpdDelay']}")
     lines.append(f"    proposals = {p1}")
 
-    user = profile["user"]
+    # Login disabled: the pre-shared key alone, even with a stored user.
+    user = "" if profile.get("xauth") == "disable" else profile["user"]
     if ike == 2 and user:
         lines += ["    local {", "      auth = eap-mschapv2",
                   f"      id = {_q(user)}", f"      eap_id = {_q(user)}", "    }"]
@@ -504,7 +542,10 @@ def cmd_connect(args):
         fail(f"no such profile: {ident}")
     if not ident:
         fail("no active profile; pick one with `select`")
-    profile = dict(store["profiles"][ident])
+    # Normalize first: profiles saved by an older version lack fields the
+    # renderer reads (pfsDh, xauth), and the login mode is derived from
+    # what is stored, not from this attempt's overrides.
+    profile = normalize_profile(dict(store["profiles"][ident]))
     if overrides.get("--user"):
         profile["user"] = overrides["--user"].strip()
     if overrides.get("--pass"):
@@ -519,7 +560,8 @@ def cmd_connect(args):
     if not profile.get("psk"):
         fail("profile has no pre-shared key; add it under Configure",
              id=ident, missing="psk")
-    if profile.get("user") and not profile.get("pass"):
+    if (profile["xauth"] != "disable" and profile.get("user")
+            and not profile.get("pass")):
         fail("profile has a username but no password", id=ident,
              missing="pass")
     render_staging(profile)
