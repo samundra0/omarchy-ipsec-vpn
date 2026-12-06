@@ -61,9 +61,13 @@ anything.
 - **IKEv2 user login is one EAP round** (`local { auth = eap-mschapv2 }`) and
   an `eap-<id>` secret; PSK + EAP rounds together are RFC 4739 multiple auth,
   which most gateways reject.
-- **One-time codes are appended to the password**; MFA profiles render
-  `reauth_time = 0` because a scheduled IKEv1 reauth would reuse the stale
-  code. Expect a reconnect at the gateway's phase-1 lifetime.
+- **Never render IKEv1 `reauth_time = 0`.** It leaves the phase-1 proposal
+  without a usable lifetime and a FortiGate silently ignores Main Mode
+  ("peer not responding" with no reply at all). MFA profiles keep the real
+  lifetime; the scheduled reauth then fails on the stale code, so expect a
+  reconnect with a fresh code at the phase-1 lifetime.
+- **One-time codes** are appended to the password (`otpMode: "append"`) or
+  sent in the gateway's second XAuth round (`"round"`, see Open items).
 - **The shell caches `Panel.qml` in memory.** Only `omarchy restart shell`
   loads QML changes (`bin/install` does it; `--no-restart` for `ipsecctl`-only
   changes). The shell refuses symlinked plugins, so installs are copies.
@@ -114,8 +118,15 @@ user or key. Do **not**, without the user asking: connect a real tunnel, run
 - `save --json` and `connect --pass/--token` put secrets on argv (visible in
   `ps` for the connect window). Accepted for a single-user desktop; stdin-based
   overrides are the follow-up.
-- PSK + XAUTH + appended one-time code has no public confirmation of working
-  with strongSwan against a FortiGate; one report shows the gateway repeating
-  the XAUTH request until timeout. Debug on the gateway with
-  `diag debug application ike -1` if it happens.
+- FortiGate + FortiToken over IKEv1 asks for the code in a **second XAuth
+  round** (as XAUTH_PASSCODE or another XAUTH_USER_PASSWORD) after the
+  password; stock strongSwan resends the password there and the login loops.
+  Profiles with `otpMode: "round"` render the code as its own secret
+  `xauth-<id>-otp { id = "<user>#otp" }`, which only a strongSwan with the
+  xauth-generic patch from the author's local build (`xauth-generic-otp.patch`)
+  reads. Arch's strongswan 6.x is also built without IKEv1 (`--enable-ikev1`
+  is off by default since 6.0, and xauth-generic goes with it), so IKEv1 on
+  Arch needs a rebuilt package anyway. Not yet confirmed against a real
+  FortiGate; email/SMS codes (sent only after the password round) would need
+  an interactive prompt instead.
 - Only English strings ship.

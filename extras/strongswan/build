@@ -1,0 +1,34 @@
+#!/bin/sh
+# Build Arch's strongswan package with IKEv1 and the two-factor XAuth patch.
+#
+# Arch builds strongSwan 6.x without IKEv1 (--enable-ikev1 is off by
+# default since 6.0, and xauth-generic goes with it). This rebuilds the
+# official package from Arch's packaging repo, pinned to the commit the
+# patches were made against, with three changes (PKGBUILD.diff):
+#   --enable-ikev1 --enable-xauth-generic, pkgrel 3.2, and
+#   xauth-generic-otp.patch: answer a gateway's second XAuth prompt (the
+#   one-time code, FortiGate + FortiToken/Authenticator) from the
+#   "<user>#otp" secret that ipsecctl writes for otpMode "round".
+#
+# Usage: extras/strongswan/build [workdir]   (default ~/code/strongswan-ikev1)
+# Then:  sudo pacman -U <workdir>/pkg/strongswan-6.1.0-3.2-*.pkg.tar.zst
+#        and add `IgnorePkg = strongswan` to /etc/pacman.conf, or the next
+#        upgrade brings back the build without IKEv1.
+set -eu
+HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+WORK="${1:-$HOME/code/strongswan-ikev1}"
+REPO=https://gitlab.archlinux.org/archlinux/packaging/packages/strongswan.git
+PIN=c2c6871   # upgpkg: 6.1.0-3
+
+mkdir -p "$WORK"
+if [ ! -d "$WORK/pkg/.git" ]; then
+  git clone -q "$REPO" "$WORK/pkg"
+fi
+cd "$WORK/pkg"
+git checkout -q -f "$PIN"
+git apply "$HERE/PKGBUILD.diff"
+cp "$HERE/xauth-generic-otp.patch" .
+# strongSwan's release signing key, shipped in Arch's packaging repo.
+gpg --import keys/pgp/*.asc 2>/dev/null || true
+makepkg -s -f --nocheck
+ls -1 "$WORK"/pkg/strongswan-6.1.0-3.2-*.pkg.tar.zst | grep -v debug

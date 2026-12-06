@@ -83,6 +83,11 @@ DEFAULTS = {
     "pass": "",
     "token": "",
     "mfa": False,
+    # How the one-time code reaches the gateway: "append" adds it to the
+    # password (one login round), "round" answers the gateway's second
+    # XAuth request with it (FortiGate + FortiToken). "round" needs a
+    # strongSwan whose xauth-generic reads the "<user>#otp" secret.
+    "otpMode": "append",
     "ike": 1,
     "aggressive": False,
     "dh": ["modp2048"],
@@ -249,6 +254,11 @@ def normalize_profile(profile, new_id=""):
                      f"(e.g. aes256-sha256): {p!r}")
             cleaned_props.append(p)
         merged[key] = cleaned_props
+    otp_mode = str(merged.get("otpMode") or "append").strip().lower()
+    if otp_mode not in ("append", "round"):
+        fail("otpMode must be append or round")
+    merged["otpMode"] = otp_mode
+
     for key in ("pfs", "natT", "modeCfg", "fullTunnel", "mfa", "aggressive"):
         merged[key] = bool(merged.get(key, DEFAULTS[key]))
 
@@ -412,13 +422,15 @@ def render_profile(profile):
         lines.append("    encap = yes")
     lines.append("    mobike = no")
     # IKEv1 refreshes by reauthentication, so the phase-1 lifetime is
-    # reauth_time; IKEv2 rekeys key material in place. With a one-time
-    # code baked into the secret a scheduled reauth would fail on the
-    # stale code, so MFA profiles disable it and the gateway's lifetime
-    # sets the boundary (reconnect, the way vendor clients re-prompt).
+    # reauth_time; IKEv2 rekeys key material in place. Always the real
+    # lifetime, MFA included: reauth_time = 0 leaves the phase-1 proposal
+    # without a usable life duration, and a FortiGate drops that first
+    # message without answering (seen live: no reply to Main Mode until
+    # reauth_time was set). With MFA the scheduled reauth fails on the stale
+    # code, so the tunnel ends at the lifetime and is reconnected with a
+    # fresh code, as vendor clients re-prompt.
     if ike == 1:
-        reauth = 0 if profile.get("mfa") else profile["rekeyIke"]
-        lines.append(f"    reauth_time = {reauth}")
+        lines.append(f"    reauth_time = {profile['rekeyIke']}")
     else:
         lines.append(f"    rekey_time = {profile['rekeyIke']}")
     lines.append(f"    dpd_delay = {profile['dpdDelay']}")
@@ -459,9 +471,14 @@ def render_profile(profile):
     # Without a localId a secret block with no id applies to every
     # identity of the connection (upstream xauth-psk test).
     lines += [f"    secret = {_q(profile['psk'])}", "  }"]
+    # IKEv1 "round" mode: the code is its own secret, sent when the gateway
+    # asks a second time (patched xauth-generic, "<user>#otp"). IKEv2 has a
+    # single EAP round, so it always appends.
+    separate = (ike == 1 and profile.get("otpMode") == "round"
+                and bool(profile["token"]))
     if user:
         secret = profile["pass"]
-        if profile["token"]:
+        if profile["token"] and not separate:
             # One-time code for two-factor gateways: appended directly, no
             # separator. FortiGate (tip 180854) and most RADIUS/OTP setups
             # take the trailing digits as the code and the rest as the
@@ -470,6 +487,9 @@ def render_profile(profile):
         kind = "eap" if ike == 2 else "xauth"
         lines += [f"  {kind}-{ident} {{", f"    id = {_q(user)}",
                   f"    secret = {_q(secret)}", "  }"]
+        if separate:
+            lines += [f"  xauth-{ident}-otp {{", f"    id = {_q(user + '#otp')}",
+                      f"    secret = {_q(profile['token'])}", "  }"]
     lines.append("}")
     return "\n".join(lines) + "\n"
 
@@ -691,12 +711,17 @@ def parse_sas(text, match_id=""):
     # reads `<name>: #<uniqueid>, <STATE>, IKEv<version>, ...`.
     HUMAN_HEADER = re.compile(r"^\S+: #\d+, \w+, IKEv")
 
+    # strongSwan 6 prints each raw SA as one vici event line,
+    # `list-sa event {<name> {uniqueid=.. version=1 state=..`; drop the
+    # event prefix so the connection name is the first token again.
+    EVENT_PREFIX = re.compile(r"^\s*list-sa event \{\s*")
+
     def is_header(line):
-        t = line.strip()
+        t = EVENT_PREFIX.sub("", line).strip()
         return bool(t) and ("version=" in t or HUMAN_HEADER.match(t))
 
     def header_id(line):
-        t = line.strip()
+        t = EVENT_PREFIX.sub("", line).strip()
         return t.split()[0] if "version=" in t else t.split(":", 1)[0]
 
     headers = [i for i, l in enumerate(lines) if is_header(l)]

@@ -206,12 +206,12 @@ class Render(unittest.TestCase):
         text = self.ctl.render_profile(BASE)
         self.assertIn("    secret = pw\n", text)
 
-    def test_mfa_disables_scheduled_ikev1_reauth(self):
-        # A rotating FortiToken code is baked into the XAUTH secret; a
-        # timed reauth would fail on the stale code (strongSwan docs:
-        # reauth_time 0 = disabled, gateway lifetime drives renewal).
+    def test_mfa_keeps_the_real_ikev1_lifetime(self):
+        # reauth_time = 0 made a FortiGate ignore Main Mode entirely: the
+        # phase-1 proposal must always carry the profile's lifetime.
         text = self.ctl.render_profile(dict(BASE, mfa=True))
-        self.assertIn("reauth_time = 0", text)
+        self.assertIn("reauth_time = 86400", text)
+        self.assertNotIn("reauth_time = 0", text)
 
     def test_no_mfa_keeps_scheduled_reauth(self):
         text = self.ctl.render_profile(BASE)
@@ -273,6 +273,27 @@ class Render(unittest.TestCase):
 
     def test_dpd_off_renders_zero(self):
         self.assertIn("dpd_delay = 0", self.ctl.render_profile(dict(BASE, dpdDelay=0)))
+
+    def test_otp_round_mode_keeps_password_and_adds_otp_secret(self):
+        text = self.ctl.render_profile(dict(BASE, token="123456", otpMode="round"))
+        self.assertIn('xauth-corp {\n    id = alice\n    secret = pw\n  }', text)
+        self.assertIn('xauth-corp-otp {\n    id = "alice#otp"\n    secret = 123456\n  }', text)
+
+    def test_otp_append_mode_is_the_default(self):
+        p = self.ctl.normalize_profile(dict(BASE, token="123456"))
+        self.assertEqual(p["otpMode"], "append")
+        text = self.ctl.render_profile(p)
+        self.assertIn('secret = pw123456', text)
+        self.assertNotIn("#otp", text)
+
+    def test_otp_round_mode_is_ikev1_only(self):
+        text = self.ctl.render_profile(dict(BASE, ike=2, token="123456", otpMode="round"))
+        self.assertIn('secret = pw123456', text)
+        self.assertNotIn("#otp", text)
+
+    def test_rejects_unknown_otp_mode(self):
+        with self.assertRaises(SystemExit):
+            self.ctl.normalize_profile(dict(BASE, otpMode="sms"))
 
     def test_ikev2_without_user_is_psk_only(self):
         text = self.ctl.render_profile(dict(BASE, ike=2, user=""))
@@ -536,6 +557,30 @@ class ParseSas(unittest.TestCase):
         )
         state = self.ctl.parse_sas(text, "corp")
         self.assertEqual(state["clientIp"], "10.1.2.3")
+
+
+    def test_strongswan6_vici_event_line(self):
+        # strongSwan 6.1 `swanctl --list-sas --raw`: one event line per SA.
+        text = ("list-sa event {corp {uniqueid=3 version=1 state=ESTABLISHED "
+                "local-host=192.0.2.10 local-port=4500 local-id=GROUP "
+                "remote-host=203.0.113.10 remote-port=4500 "
+                "remote-id=203.0.113.10 initiator=yes "
+                "local-vips=[198.51.100.24] child-sas {corp-1 {name=corp "
+                "uniqueid=1 reqid=1 state=INSTALLED mode=TUNNEL protocol=ESP "
+                "encap=yes bytes-in=17106 packets-in=34 bytes-out=16294 "
+                "packets-out=96 local-ts=[198.51.100.24/32] "
+                "remote-ts=[0.0.0.0/0]}}}}\n"
+                "list-sas reply {}\n")
+        st = self.ctl.parse_sas(text, "corp")
+        self.assertTrue(st["connected"])
+        self.assertEqual(st["ikeState"], "ESTABLISHED")
+        self.assertEqual(st["childState"], "INSTALLED")
+        self.assertEqual(st["clientIp"], "198.51.100.24")
+        self.assertEqual(st["remoteIp"], "203.0.113.10")
+        self.assertEqual(st["bytesRecv"], 17106)
+        self.assertEqual(st["bytesSent"], 16294)
+        # Another profile's tunnel does not light this one.
+        self.assertFalse(self.ctl.parse_sas(text, "other")["connected"])
 
 
 class SaveFlow(unittest.TestCase):

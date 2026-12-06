@@ -65,6 +65,7 @@ Panel {
   property string edXauth: "save"
   property int edIke: 1
   property bool edAggr: false
+  property string edOtpMode: "append"
 
   // FortiClient's DH group numbers and their strongSwan names.
   readonly property var dhGroups: [
@@ -322,6 +323,7 @@ Panel {
       : (String(copy.user || "") !== "" && String(copy.pass || "") !== "" ? "save" : "prompt")
     root.edIke = Number(copy.ike) === 2 ? 2 : 1
     root.edAggr = copy.aggressive === true
+    root.edOtpMode = String(copy.otpMode || "") === "round" ? "round" : "append"
     root.draft = copy
     root.editing = copy
     root.editingId = copy.id
@@ -376,6 +378,7 @@ Panel {
       "pfs": d.pfs === true, "natT": d.natT === true,
       "modeCfg": d.modeCfg === true, "fullTunnel": d.fullTunnel === true,
       "mfa": login !== "disable" && d.mfa === true,
+      "otpMode": root.edOtpMode,
       "dnsServer": String(d.dnsServer || "").trim(),
       "remoteNets": splitList(d._remoteNetsText)
     }
@@ -1081,6 +1084,21 @@ Panel {
       Field { id: fUser; visible: root.edXauth !== "disable"; width: parent.width; fieldKey: "user"; label: strings.t("editor.user"); placeholder: root.edXauth === "prompt" ? strings.t("editor.askAtConnect") : ""; value: root.draft ? String(root.draft.user || "") : "" }
       Field { id: fPass; visible: root.edXauth === "save"; width: parent.width; fieldKey: "pass"; label: strings.t("editor.pass"); value: root.draft ? String(root.draft.pass || "") : ""; password: true }
       ToggleRow { id: tMfa; visible: root.edXauth !== "disable"; width: parent.width; label: strings.t("editor.mfa"); checked: root.draft ? root.draft.mfa === true : false }
+      // Where the code goes: FortiGate + FortiToken asks for it in a second
+      // XAuth prompt; RADIUS/OTP setups take it added to the password.
+      // IKEv2 (one EAP round) always adds it.
+      Caption { visible: root.edXauth !== "disable" && tMfa.checked && root.edIke === 1; text: strings.t("editor.otpMode") }
+      ButtonGroup {
+        visible: root.edXauth !== "disable" && tMfa.checked && root.edIke === 1
+        value: root.edOtpMode
+        options: [
+          { "value": "round", "label": strings.t("editor.otpRound") },
+          { "value": "append", "label": strings.t("editor.otpAppend") }
+        ]
+        foreground: root.bar.foreground
+        fontFamily: root.bar.fontFamily
+        onChanged: function(v) { root.edOtpMode = v }
+      }
       // A static code only makes sense without the per-connect prompt.
       Field { id: fToken; visible: root.edXauth !== "disable" && !tMfa.checked; width: parent.width; fieldKey: "token"; label: strings.t("editor.token"); placeholder: strings.t("editor.optional"); value: root.draft ? String(root.draft.token || "") : ""; password: true; hint: strings.t("editor.tokenHint") }
 

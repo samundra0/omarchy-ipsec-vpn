@@ -79,5 +79,8 @@
   "editor.removeProposal": "Remove this proposal",
   "editor.dhGroup": "DH group",
   "editor.keyLife": "Key life (seconds)",
-  "editor.dpdInterval": "Dead peer detection interval (seconds)"
+  "editor.dpdInterval": "Dead peer detection interval (seconds)",
+  "editor.otpMode": "Send the code",
+  "editor.otpRound": "Second prompt (FortiToken)",
+  "editor.otpAppend": "Added to password"
 }

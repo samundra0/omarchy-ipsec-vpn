@@ -11,7 +11,10 @@ helper reports.
   tunnel is up; the panel shows the address you were given and traffic.
 - **Asks for what it needs**: username, password and a **one-time code**
   (FortiToken, Google Authenticator, RSA, Duo passcode…) at connect time,
-  so nothing has to be saved if you'd rather not.
+  so nothing has to be saved if you'd rather not. The code is either added to
+  the password (most RADIUS/OTP servers) or sent when the gateway asks for it
+  in a second prompt (FortiGate with FortiToken over IKEv1; see
+  [IKEv1 on Arch](#ikev1-on-arch)).
 - **Sets itself up**: one terminal, one password.
 - **Uninstalls cleanly**, undoing exactly what setup changed.
 
@@ -76,6 +79,24 @@ is made, so uninstall can undo exactly those and nothing else.
 Right-click the bar icon to disconnect. Keyboard: arrows move between
 profiles, Enter connects, Esc closes.
 
+### IKEv1 on Arch
+
+strongSwan 6.x leaves IKEv1 out unless it is built with `--enable-ikev1`, and
+Arch's package is built without it (`journalctl -u strongswan` then says
+`IKE version 1 not supported`). IKEv2 profiles work with the stock package.
+For IKEv1 gateways, rebuild Arch's `strongswan` package with `--enable-ikev1`
+(which brings `xauth-generic` back) and hold it with `IgnorePkg = strongswan`.
+The **Second prompt** two-factor mode additionally needs xauth-generic to read
+the code from a separate `<user>#otp` secret, which stock strongSwan does not
+do; it is a small patch to `src/libcharon/plugins/xauth_generic/xauth_generic.c`.
+`extras/strongswan/build` does all of this: it rebuilds Arch's own package
+with IKEv1 and the patch, and prints the file to install with `pacman -U`.
+
+Gateways that only allow some networks through the VPN (split tunnel) send
+that list in Cisco Unity attributes, as FortiClient expects. strongSwan only
+asks for it with `cisco_unity = yes` in `/etc/strongswan.d/charon.conf`; it
+then narrows the tunnel to those networks and routes nothing else through it.
+
 ### Gateway notes
 
 Defaults: IKEv1 main mode, AES-256/128 with SHA-256, DH group 14
@@ -85,7 +106,7 @@ settings in **Advanced Settings**:
 
 | Gateway | Usually needs |
 |---|---|
-| FortiGate | DH group from the tunnel's phase 1 (FortiClient profiles are often `modp1536` = group 5). **Aggressive mode** if the tunnel has a peer ID; put that ID in **Local ID** (Phase 1). Two-factor for FortiToken. |
+| FortiGate | DH group from the tunnel's phase 1 (FortiClient profiles are often `modp1536` = group 5). **Aggressive mode** if the tunnel has a peer ID; put that ID in **Local ID** (Phase 1). Two-factor with **Send the code: Second prompt** for FortiToken on IKEv1. |
 | Cisco ASA / IOS (EasyVPN) | **Aggressive mode**; **Local ID** = the group name, **Pre-shared key** = the group password. Often `aes256-sha1`, `modp1024` on older boxes. |
 | pfSense / OPNsense (IKEv1 mobile) | Whatever the Mobile Clients phase 1 says; main mode with XAUTH by default. |
 | IKEv2 servers | Turn on **IKEv2**; the PSK must be the one the server authenticates with. |

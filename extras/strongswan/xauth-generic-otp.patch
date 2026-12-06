@@ -1,0 +1,82 @@
+--- a/src/libcharon/plugins/xauth_generic/xauth_generic.c
++++ b/src/libcharon/plugins/xauth_generic/xauth_generic.c
+@@ -40,8 +40,34 @@
+ 	 * ID of the peer
+ 	 */
+ 	identification_t *peer;
++
++	/**
++	 * Number of XAUTH_USER_PASSWORD requests answered so far
++	 */
++	u_int password_rounds;
+ };
+ 
++/**
++ * Two-factor gateways (FortiGate with FortiToken, among others) send a
++ * second XAuth request for the one-time code once the password has been
++ * accepted, asking for it as XAUTH_PASSCODE or as another
++ * XAUTH_USER_PASSWORD. The code is kept as its own XAuth secret for the
++ * identity "<user>#otp", so it never replaces the stored password.
++ */
++static shared_key_t *get_otp(private_xauth_generic_t *this)
++{
++	identification_t *id;
++	shared_key_t *shared;
++	char buf[BUF_LEN];
++
++	snprintf(buf, sizeof(buf), "%Y#otp", this->peer);
++	id = identification_create_from_string(buf);
++	shared = lib->credmgr->get_shared(lib->credmgr, SHARED_EAP, id,
++									  this->server);
++	id->destroy(id);
++	return shared;
++}
++
+ METHOD(xauth_method_t, initiate_peer, status_t,
+ 	private_xauth_generic_t *this, cp_payload_t **out)
+ {
+@@ -84,12 +110,42 @@
+ 							PLV1_CONFIGURATION_ATTRIBUTE, XAUTH_USER_NAME,
+ 							this->peer->get_encoding(this->peer)));
+ 				break;
++			case XAUTH_PASSCODE:
++				shared = get_otp(this);
++				if (!shared)
++				{
++					DBG1(DBG_IKE, "no XAuth one-time code found for '%Y#otp'",
++						 this->peer);
++					enumerator->destroy(enumerator);
++					cp->destroy(cp);
++					return FAILED;
++				}
++				DBG1(DBG_IKE, "answering XAuth passcode request with the "
++					 "one-time code");
++				cp->add_attribute(cp, configuration_attribute_create_chunk(
++							PLV1_CONFIGURATION_ATTRIBUTE, XAUTH_PASSCODE,
++							shared->get_key(shared)));
++				shared->destroy(shared);
++				break;
+ 			case XAUTH_NEXT_PIN:
+ 				type = SHARED_PIN;
+ 				/* FALL */
+ 			case XAUTH_USER_PASSWORD:
+-				shared = lib->credmgr->get_shared(lib->credmgr, type,
+-												  this->peer, this->server);
++				shared = NULL;
++				if (type == SHARED_EAP && this->password_rounds++ > 0)
++				{	/* asked again after the password: the one-time code */
++					shared = get_otp(this);
++					if (shared)
++					{
++						DBG1(DBG_IKE, "XAuth asks for a password again, "
++							 "answering with the one-time code");
++					}
++				}
++				if (!shared)
++				{
++					shared = lib->credmgr->get_shared(lib->credmgr, type,
++												this->peer, this->server);
++				}
+ 				if (!shared)
+ 				{
+ 					DBG1(DBG_IKE, "no XAuth %s found for '%Y' - '%Y'",
