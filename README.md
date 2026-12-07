@@ -121,6 +121,12 @@ If the panel or `swanlink doctor` then reports the root helper or polkit
 policy as out of date, run setup again: it only refreshes those files, with
 no rebuild. Profiles and saved logins are kept.
 
+On Omarchy, the shell keeps running the panel it loaded until it restarts,
+so after `plugin add` over an earlier install or `plugin update`, run
+`omarchy restart shell`. From 0.3.0 the panel notices this itself and shows
+a **Restart shell** button. If something setup installed is out of date
+after an update, setup opens again by itself (once per version).
+
 ### What setup changes
 
 | What | Where |

@@ -1047,5 +1047,51 @@ class SaveFlow(unittest.TestCase):
         self.assertNotIn("no authorities", msg)
 
 
+class Versions(unittest.TestCase):
+    """The panel's compiled-in version against the files on disk, and the
+    setup offer that repeats once per version."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.ctl = load_ctl(os.path.join(cls.tmp.name, "c"), os.path.join(cls.tmp.name, "s"))
+
+    def test_panel_version_matches_manifest(self):
+        import re
+        with open(os.path.join(ROOT, "manifest.json")) as f:
+            manifest = json.load(f)["version"]
+        with open(os.path.join(ROOT, "Panel.qml")) as f:
+            m = re.search(r'panelVersion: "([^"]+)"', f.read())
+        self.assertIsNotNone(m)
+        self.assertEqual(m.group(1), manifest)
+        self.assertEqual(self.ctl.app_version(), manifest)
+
+    def first_run(self, doctor_ok=False):
+        opened = []
+        self.ctl.doctor = lambda: {"ok": doctor_ok, "checks": []}
+        self.ctl.open_terminal = lambda args: opened.append(args)
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaises(SystemExit):
+            self.ctl.cmd_first_run([])
+        return json.loads(out.getvalue()), opened
+
+    def test_setup_offered_once_per_version(self):
+        mark = self.ctl.FIRST_RUN_MARK
+        if os.path.exists(mark):
+            os.remove(mark)
+        r, opened = self.first_run()
+        self.assertTrue(r["launched"])
+        r, opened = self.first_run()
+        self.assertFalse(r["launched"])
+        self.assertEqual(opened, [])
+        # A marker from an older version (or the old timestamp-only
+        # format) offers setup again when something is out of date.
+        with open(mark, "w") as f:
+            f.write("2026-11-30T10:00:00\n")
+        r, opened = self.first_run()
+        self.assertTrue(r["launched"])
+        self.assertEqual(opened, [["setup"]])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -74,6 +74,9 @@ APP_DIR = os.path.join(DATA_DIR, "app")
 LAUNCHER = os.path.join(HOME, ".local", "bin", COMMAND)
 
 PLUGIN_DIR = os.path.dirname(os.path.realpath(__file__))
+# The version on disk (manifest.json, next to this file). The panel compares
+# it with the version compiled into the Panel.qml the shell is running.
+MANIFEST_PATH = os.path.join(PLUGIN_DIR, "manifest.json")
 HELPER_DIR = "/usr/local/libexec/" + APP
 HELPER_PATH = HELPER_DIR + "/" + APP + "-root"
 POLICY_NAME = "io.github.samundra0.ipsecvpn.policy"
@@ -1523,6 +1526,14 @@ def installed_state(src, dest):
         return "ok"
 
 
+def app_version():
+    try:
+        with open(MANIFEST_PATH) as f:
+            return str(json.load(f).get("version") or "")
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
 def doctor():
     checks = []
 
@@ -1588,7 +1599,7 @@ def doctor():
     ok = all(c["ok"] for c in checks if not c["optional"])
     fixes = [f"{c['fix']} ({c['label']})" for c in checks
              if not c["ok"] and not c["optional"] and c["fix"]]
-    return {"ok": ok, "checks": checks, "fixes": fixes}
+    return {"ok": ok, "checks": checks, "fixes": fixes, "version": app_version()}
 
 
 def cmd_doctor(args):
@@ -1809,14 +1820,23 @@ def open_terminal(command):
 
 
 def cmd_first_run(args):
-    """Omarchy has no post-install hook: the panel calls this on its first
-    load. It opens setup once; the marker lives with the setup record, so
-    an uninstall (which deletes both) makes a reinstall offer it again."""
-    if os.path.exists(FIRST_RUN_MARK):
+    """Omarchy has no post-install hook: the panel calls this when the
+    doctor finds something missing. It opens setup once per version: the
+    marker holds the version it was offered for, so an update that leaves
+    the system files out of date (and a re-add after `omarchy plugin
+    remove`, which keeps the marker) offers it again; an uninstall deletes
+    the marker with the setup record."""
+    version = app_version()
+    try:
+        with open(FIRST_RUN_MARK) as f:
+            offered = f.readline().strip()
+    except OSError:
+        offered = None
+    if offered is not None and offered == version:
         emit({"ok": True, "launched": False, "message": "already offered"})
     os.makedirs(DATA_DIR, exist_ok=True)
     with open(FIRST_RUN_MARK, "w") as f:
-        f.write(time.strftime("%Y-%m-%dT%H:%M:%S\n"))
+        f.write(version + "\n" + time.strftime("%Y-%m-%dT%H:%M:%S\n"))
     if doctor()["ok"]:
         emit({"ok": True, "launched": False, "message": "nothing to set up"})
     open_terminal(["setup"])

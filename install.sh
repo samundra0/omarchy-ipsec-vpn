@@ -22,7 +22,7 @@ python3 -c 'import sys, curses; sys.exit(sys.version_info < (3, 8))' 2>/dev/null
 # A fresh copy each time, so files removed upstream do not linger.
 rm -rf "$APP.new"
 mkdir -p "$APP.new" "$BIN"
-cp -R "$SRC/ipsecctl" "$SRC/tui" "$SRC/system" "$SRC/extras" "$SRC/LICENSE" "$APP.new/"
+cp -R "$SRC/ipsecctl" "$SRC/manifest.json" "$SRC/tui" "$SRC/system" "$SRC/extras" "$SRC/LICENSE" "$APP.new/"
 find "$APP.new" -name __pycache__ -prune -exec rm -rf {} +
 rm -rf "$APP"
 mv "$APP.new" "$APP"

@@ -11,6 +11,8 @@
   "actions.connect": "Connect",
   "actions.disconnect": "Disconnect",
   "setup.header": "Setup",
+  "update.restart": "Swanlink %1 is installed, but the shell is still running the previous panel. Restart the shell to load it.",
+  "update.restartButton": "Restart shell",
   "setup.run": "Run setup",
   "setup.recheck": "Check again",
   "status.header": "Tunnel",

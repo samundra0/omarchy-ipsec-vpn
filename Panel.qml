@@ -20,6 +20,14 @@ Panel {
   // directory (same convention as Beam).
   readonly property string pluginDir: decodeURIComponent(String(Qt.resolvedUrl(".")).replace(/^file:\/\//, "")).replace(/\/$/, "")
   readonly property string helper: pluginDir + "/ipsecctl"
+  // This file's version; keep equal to manifest.json's (a test checks).
+  // The shell keeps running the Panel.qml it first loaded until it
+  // restarts, even after `omarchy plugin update` replaced the files, so
+  // when ipsecctl reports a different version on disk the panel asks for
+  // a restart.
+  readonly property string panelVersion: "0.3.0"
+  property string diskVersion: ""
+  readonly property bool shellStale: diskVersion !== "" && diskVersion !== panelVersion
 
   // ---------------------------------------------------------------- state
   property var profiles: []
@@ -474,6 +482,7 @@ Panel {
         if (!d) return
         root.checks = d.checks || []
         root.doctorOk = d.ok === true
+        root.diskVersion = String(d.version || "")
         // Omarchy has no post-install hook, so the first load after
         // install offers setup itself; ipsecctl remembers it did.
         if (!root.doctorOk && !root.firstRunChecked) {
@@ -836,6 +845,30 @@ Panel {
               bordered: true
               onClicked: root.backToCreds()
             }
+          }
+        }
+
+        // ---------- Update waiting for a shell restart ----------
+        Column {
+          visible: root.shellStale
+          width: parent.width
+          spacing: Style.space(8)
+
+          PanelSeparator { foreground: root.bar.foreground }
+          QQC.Label {
+            textFormat: Text.PlainText
+            text: strings.t("update.restart").arg(root.diskVersion)
+            font.pixelSize: Style.font.body
+            wrapMode: Text.WordWrap
+            width: parent.width
+          }
+          Button {
+            text: strings.t("update.restartButton")
+            active: true
+            foreground: root.bar.foreground
+            fontFamily: root.bar.fontFamily
+            bordered: true
+            onClicked: root.bar.run("omarchy restart shell")
           }
         }
 

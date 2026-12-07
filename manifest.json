@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "ipsec.panel",
   "name": "Swanlink",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": "Samundra Raj Bajracharya",
   "license": "MIT",
   "description": "Connect to remote-access IPsec VPN gateways (FortiGate, Cisco, Palo Alto, SonicWall, pfSense and others) from the Omarchy bar via strongSwan: IKEv1 PSK + XAUTH or IKEv2 EAP, optional one-time codes, profiles and live tunnel state.",
